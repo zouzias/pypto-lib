@@ -94,6 +94,10 @@ class Qwen38Config:
         return self.num_key_value_heads * self.head_dim
 
     @property
+    def attention_qkv_width(self) -> int:
+        return 2 * (self.attention_q_width + self.attention_kv_width)
+
+    @property
     def rotary_dim(self) -> int:
         return int(self.head_dim * self.partial_rotary_factor)
 

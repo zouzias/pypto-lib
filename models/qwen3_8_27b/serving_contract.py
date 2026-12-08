@@ -38,11 +38,11 @@ class Qwen38ServingContract:
             raise TypeError("prefill tokens must be an int")
         if not self.prefill_tile_tokens <= num_tokens <= self.max_prefill_tokens_per_request:
             raise ValueError(
-                f"Qwen3.8 prefill requires {self.prefill_tile_tokens} to "
+                f"Packed prefill requires {self.prefill_tile_tokens} to "
                 f"{self.max_prefill_tokens_per_request} tokens"
             )
         if num_tokens % self.prefill_tile_tokens:
-            raise ValueError(f"Qwen3.8 prefill requires a multiple of {self.prefill_tile_tokens} tokens")
+            raise ValueError(f"Packed prefill requires a multiple of {self.prefill_tile_tokens} tokens")
 
 
 # `config` owns the capacities; this carries them to serving under the ABI's own names.

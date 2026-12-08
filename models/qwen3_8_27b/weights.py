@@ -406,10 +406,10 @@ def _weight_map(index: Any) -> dict[str, str]:
     return weights
 
 
-def _load_checkpoint_index(checkpoint_dir: str | Path) -> dict[str, str]:
-    path = Path(checkpoint_dir) / ECO_INDEX
+def load_checkpoint_index(checkpoint_dir: str | Path, filename: str = ECO_INDEX) -> dict[str, str]:
+    path = Path(checkpoint_dir) / filename
     if not path.is_file():
-        raise FileNotFoundError(f"missing Eco-Tech checkpoint index: {path}")
+        raise FileNotFoundError(f"missing safetensors checkpoint index: {path}")
     return _weight_map(json.loads(path.read_text()))
 
 
@@ -516,7 +516,7 @@ def checkpoint_summary(
     checkpoint_dir = Path(checkpoint_dir)
     with _shared_fetch_lock(checkpoint_dir):
         _check_checkpoint_revision(checkpoint_dir, revision)
-        shards = _text_shards(_load_checkpoint_index(checkpoint_dir), contract)
+        shards = _text_shards(load_checkpoint_index(checkpoint_dir), contract)
         _check_local_shards(checkpoint_dir, shards)
         summary = _verify_text_shard_headers(
             shards, contract, lambda shard: _local_header(checkpoint_dir / shard),
@@ -696,7 +696,7 @@ def prepare_qwen38_weights(
     prepared: dict[str, Any] = {}
     with _shared_fetch_lock(checkpoint_dir):
         _check_checkpoint_revision(checkpoint_dir, revision)
-        shards = _text_shards(_load_checkpoint_index(checkpoint_dir), contract)
+        shards = _text_shards(load_checkpoint_index(checkpoint_dir), contract)
         _check_local_shards(checkpoint_dir, shards)
 
         for shard, specs in shards.items():

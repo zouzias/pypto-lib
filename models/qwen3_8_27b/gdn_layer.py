@@ -17,20 +17,20 @@
 
 The layer reads and updates a caller-owned recurrent state row and returns O.
 """
+from models.qwen3_8_27b import chunk_cumsum, scaled_dot_kkt, wy_fast, chunk_h, chunk_o_pipe
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import CHUNK_TILE, DISPATCH_TOKENS, cumsum_ref, gdn_chunk_cumsum
-from chunk_h import (FSTATE_DYN, chunk_h_ref, compare_final_state,
-                     gdn_chunk_h_final, row_base_table)
-from chunk_o_pipe import gdn_chunk_o_pipe
-from config import QWEN3_8_27B
-from delta_rule_reference import chunk_o_ref
-from reference import frob_ok, make_inputs, to_hT
-from scaled_dot_kkt import gdn_scaled_dot_kkt, kkt_ref
-import solve_tril
-from solve_tril import gdn_solve_tril, solve_tril_ref
-from wy_fast import gdn_wy_fast, wy_fast_ref
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE, DISPATCH_TOKENS, cumsum_ref
+from models.qwen3_8_27b.chunk_h import (FSTATE_DYN, chunk_h_ref, compare_final_state,
+                     row_base_table)
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import chunk_o_ref
+from models.qwen3_8_27b.reference import frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b.scaled_dot_kkt import kkt_ref
+from models.qwen3_8_27b import solve_tril
+from models.qwen3_8_27b.solve_tril import solve_tril_ref
+from models.qwen3_8_27b.wy_fast import wy_fast_ref
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -62,13 +62,21 @@ def run_config(backend_type: str = "a2a3", sim: bool = False, device: int = 0, s
     )
 
 
-def build_kernel(rows: int = 1, inline: bool = False):
+def build_kernel(rows: int = 1, inline: bool = False, *, heads: int = H, key_heads: int = HG):
     """The delta rule, with resumed state for each cache owner this call carries.
 
     `rows` is how many owners the call publishes to. One is the single-request case and
     is not a separate program: `row_base` still marks sequence boundaries inside the
     call, so one owned cache row can carry several packed sequences.
     """
+    H, HG = heads, key_heads
+    VAL_WIDTH = heads * D
+    gdn_chunk_cumsum = chunk_cumsum.build_kernel(heads, inline=True)
+    gdn_scaled_dot_kkt = scaled_dot_kkt.build_kernel(heads, key_heads, inline=True)
+    gdn_solve_tril = solve_tril.build_kernel(heads, inline=True)
+    gdn_wy_fast = wy_fast.build_kernel(heads, key_heads, inline=True)
+    gdn_chunk_h_final = chunk_h.build_kernel(heads, key_heads, inline=True)
+    gdn_chunk_o_pipe = chunk_o_pipe.build_kernel(heads, key_heads, inline=True)
     if rows < 1:
         raise ValueError("the GDN layer needs at least one cache owner")
 
