@@ -149,8 +149,6 @@ def sample_remap(
 
 @pl.jit.aiv
 def fused_sampling_aiv(
-    p_out: pl.InOut[pl.Tensor],
-    q_out: pl.InOut[pl.Tensor],
     logits: pl.Tensor,
     temperatures: pl.Tensor,
     top_ps: pl.Tensor,
@@ -162,6 +160,8 @@ def fused_sampling_aiv(
     seeds: pl.Tensor,
     positions: pl.Tensor,
     is_verify: pl.Tensor,
+    p_out: pl.InOut[pl.Tensor],
+    q_out: pl.InOut[pl.Tensor],
     logprobs: pl.InOut[pl.Tensor],
     selected: pl.InOut[pl.Tensor],
     accepted: pl.InOut[pl.Tensor],
@@ -521,25 +521,25 @@ def fused_sampling_aiv(
             row_verify = False
             sample_draft_row = pl.cast(0, pl.INT32)
             if verify_enabled:
-                row_verify = pl.simt.load(is_verify, (row,)) != 0
-                sample_draft_row = pl.simt.load(identity, (row,))
-            seed_bits = pl.simt.load(seeds, (row // control_stride,))
+                row_verify = pl.simt.load(is_verify, (row,), l1cache="uncache") != 0
+                sample_draft_row = pl.simt.load(identity, (row,), l1cache="uncache")
+            seed_bits = pl.simt.load(seeds, (row // control_stride,), l1cache="uncache")
             seed = pl.simt.bitcast(seed_bits, pl.UINT64)
-            position = pl.simt.load(positions, (row,))
+            position = pl.simt.load(positions, (row,), l1cache="uncache")
             sequence = pl.cast(position, pl.UINT64) * 3
             resid = pl.cast(-1, pl.INT32)
             if verify_enabled:
-                resid = pl.simt.load(local_ids, (sample_draft_row,))
+                resid = pl.simt.load(local_ids, (sample_draft_row,), l1cache="uncache")
                 draft_lp = pl.const(COMPACT_NEG_INF, pl.FP32)
                 if resid >= 0:
-                    draft_lp = pl.simt.load(aligned, (sample_draft_row, resid))
-                pl.simt.store(selected_draft_lp, (row,), draft_lp)
+                    draft_lp = pl.simt.load(aligned, (sample_draft_row, resid), l1cache="uncache")
+                pl.simt.store(selected_draft_lp, (row,), draft_lp, l1cache="uncache")
             accept = True
             sample_id = pl.cast(-1, pl.INT32)
             total = pl.simt.bitcast(pl.simt.load(p_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
             if row_verify:
                 zp = pl.cast(total, pl.INT64)
-                outside_bits = pl.simt.load(outside, (row,))
+                outside_bits = pl.simt.load(outside, (row,), l1cache="uncache")
                 outside_mass = pl.cast(pl.simt.bitcast(outside_bits, pl.UINT32), pl.INT64)
                 q_total = pl.simt.bitcast(pl.simt.load(q_out, (row, COMPACT_TOPK - 1), l1cache="uncache"), pl.UINT32)
                 zq = pl.cast(q_total, pl.INT64) + outside_mass
@@ -677,9 +677,13 @@ def fused_sampling_aiv(
                         else:
                             fresh_hi = pl.cast(fresh_mid, pl.INT32)
                 sample_id = fresh_lo
-            pl.simt.store(selected, (row,), sample_id)
+            pl.simt.store(selected, (row,), sample_id, l1cache="uncache")
             if verify_enabled:
-                pl.simt.store(accepted, (row,), pl.cast(accept, pl.INT8))
+                pl.simt.store(accepted, (row,), pl.cast(accept, pl.INT8), l1cache="uncache")
+        # Fence SIMT GM stores and drain all pipes before kernel exit
+        # (see hw-native-sys/pypto#3815).
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
     return p_out, q_out, logprobs, selected, accepted, selected_draft_lp
 
 
@@ -700,16 +704,21 @@ def lookup_aiv(
         else:
             live_row = row < COMPACT_ROWS
         if live_row:
-            candidate = pl.simt.load(selected, (row,))
+            candidate = pl.simt.load(selected, (row,), l1cache="uncache")
             token = pl.cast(-1, pl.INT32)
             if candidate >= 0 and candidate < COMPACT_TOPK:
-                token = pl.simt.load(indices, (row, candidate))
+                token = pl.simt.load(indices, (row, candidate), l1cache="uncache")
             if packed_output:
-                pl.simt.store(tokens, (row, 0), token)
+                pl.simt.store(tokens, (row, 0), token, l1cache="uncache")
                 for col in pl.unroll(SAMPLED_IDS_PAD - 1):
-                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32))
+                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32), l1cache="uncache")
             else:
-                pl.simt.store(tokens, (row,), token)
+                pl.simt.store(tokens, (row,), token, l1cache="uncache")
+        # Pure-SIMT AIV kernels omit ptoas_auto_sync_tail(PIPE_ALL); drain SIMT
+        # GM stores before exit so downstream tasks do not read stale heap data
+        # (see hw-native-sys/pypto#3815).
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
     return tokens
 
 
@@ -738,8 +747,8 @@ def sample(
     selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
     with pl.spmd(pl.min(rows, COMPACT_WORKERS), name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, values, temperatures, top_ps, top_ks, values, positions, positions, positions,
-            seeds, positions, no_verify, logprobs, selected, accepted, selected_draft_lp, False, 1,
+            values, temperatures, top_ps, top_ks, values, positions, positions, positions,
+            seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
         )
     with pl.spmd((rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS, name_hint="sample_lookup"):
         sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
@@ -785,8 +794,8 @@ def dspark_rejection_sample(
     q_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
     with pl.spmd(COMPACT_ROW_WORKERS, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
-            p_cdf, q_cdf, topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
-            seeds, positions, is_verify, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
+            topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
+            seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
         )
     with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
         candidate = lookup_aiv(target_ids, selected, candidate, False)
@@ -809,19 +818,30 @@ def dspark_rejection_sample(
 @pl.jit.inline(auto_scope=False)
 def pad_logits(
     logits: pl.Tensor,
-    live_rows: pl.Scalar[pl.INDEX],
-    capacity: pl.constexpr,
+    start_row: pl.Scalar[pl.INDEX],
+    end_row: pl.Scalar[pl.INDEX],
+    *,
+    ordered: pl.constexpr = True,
 ):
-    """Initialize the padded rows of a capacity-sized FP32 logit buffer."""
-    with pl.spmd(pl.min(capacity, 64), name_hint="compact_pad_logits"):
+    """Initialize padded rows [start_row, end_row) of an FP32 logit buffer."""
+    workers = pl.min(64, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="compact_pad_logits"):
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, capacity, pl.min(capacity, 64)):
-            if row >= live_rows:
-                zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
-                for col in pl.range(0, VOCAB, 4096):
-                    count = pl.min(4096, VOCAB - col)
-                    logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
-                pl.system.barrier(pipe=pl.PipeType.ALL)
+        # Touch an untouched live tile via MTE2/MTE3 so the graph builder
+        # orders overlapping padding writes after the upstream LM head gather.
+        if ordered and worker == 0 and start_row > 0:
+            anchor = pl.load(logits, [0, 0], [1, 16])
+            logits = pl.store(anchor, [0, 0], logits)
+        row_count = pl.max(0, end_row - start_row)
+        tiles_per_row = (VOCAB + 4095) // 4096
+        total_tiles = row_count * tiles_per_row
+        zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
+        for work in pl.range(worker, total_tiles, workers):
+            row = start_row + work // tiles_per_row
+            col = (work % tiles_per_row) * 4096
+            count = pl.min(4096, VOCAB - col)
+            logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
+        pl.system.barrier(pipe=pl.PipeType.ALL)
     return logits
 
 

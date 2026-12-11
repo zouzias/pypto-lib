@@ -130,9 +130,9 @@ def _m128_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wvs: pl.Tensor,
+    wos: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
-    wos: pl.Tensor,
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
 ):
@@ -419,7 +419,10 @@ def _m128_cube(
         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, stage, core_type=pl.KernelType.AIC)
     pl.system.wait_intra_block(15, pipe=pl.PipeType.MTE1)
     pl.system.wait_intra_block(31, pipe=pl.PipeType.MTE1)
-    return y
+    # Drain PIPE_FIX stores to GM before kernel exit.
+    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -600,14 +603,14 @@ def _m128_group(
     xs: pl.Tensor,
     wv: pl.Tensor,
     wvs: pl.Tensor,
-    mid: pl.InOut[pl.Tensor],
-    ms: pl.InOut[pl.Tensor],
     wo: pl.Tensor,
     wos: pl.Tensor,
+    mid: pl.InOut[pl.Tensor],
+    ms: pl.InOut[pl.Tensor],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
 ):
-    y = _m128_cube(x, xs, wvs, mid, ms, wos, y, ROWS)
+    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, y, ROWS)
     mid, ms = _m128_vector(wv, wo, mid, ms, ROWS)
     return mid, ms, y
 
@@ -628,7 +631,7 @@ def _m128_pipeline(
     ROWS: pl.constexpr,
 ):
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection", deps=[deps[i] for i in range(dep_count)]) as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, mid, ms, wo, wos, y, ROWS)
+        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS)
     return ready
 
 
@@ -1044,6 +1047,9 @@ def _small_cube(
         # The two vector lanes retire only after their cube has published O-B.
         pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
         pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
+        # Drain PIPE_FIX stores to GM before AIC kernel exit.
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -1669,6 +1675,9 @@ def _fused256_cube(
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+        # Drain PIPE_FIX stores to GM before kernel exit.
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -2562,6 +2571,9 @@ def _tail_cube(
         # Publish the last GM store to both vector lanes of this worker.
         pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
         pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
+        # Drain PIPE_FIX stores to GM before AIC kernel exit.
+        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
