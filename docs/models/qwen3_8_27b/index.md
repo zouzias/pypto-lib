@@ -62,6 +62,48 @@ contributes spans aligned to 256 tokens. Decode batches are padded to a multiple
 of 16, at most 128 rows. These are implementation limits; the complete serving
 path has been validated at a 2048-token extent with two concurrent requests.
 
+## Optional MTP-1 drafting
+
+The W8A8 checkpoint includes one full-attention MTP layer. Load it with
+`weights.load_mtp_weights(checkpoint_dir)` and reuse the target embedding table and
+LM head. The existing text weight loader can also be used independently of MTP.
+
+| Entry | Work |
+| --- | --- |
+| [prefill_mtp.py](../../../models/qwen3_8_27b/prefill_mtp.py) · `build_l3_kernel(t, kv_rows=...)` | Project historical rows and scatter their K/V into the MTP cache. |
+| [decode_mtp.py](../../../models/qwen3_8_27b/decode_mtp.py) · `build_l3_kernel(batch, max_pages=..., kv_rows=...)` | Append one position per request and return FP32 draft logits using the full MTP layer and shared LM head. |
+
+Each row pairs the target's normalized BF16 hidden state at position `i` with
+the BF16 embedding of the token at `i + 1`. Use
+`rms_lm_head.build_hidden_l3_kernel(rows)` with the target forward's final
+residual, MLP delta, and target final norm weight to get those hidden states.
+Use the rotary rows for the embedded tokens.
+
+For a prompt with `L` tokens, send the first `L - 1` pairs through the cache-only
+prefill entry. With a one-token prompt, proceed directly to the draft step.
+Cache rows use zero-based indices for the MTP pairs. Across chunks,
+retain the preceding target hidden row until its next-token embedding is
+available. Pad the packed prefill extent to a multiple of 16 and set each
+padding slot to `-1`. Each live slot names a distinct physical row in the
+`[kv_rows, 1024]` BF16 key and value pools. Query projection, attention,
+output projection, MLP, final normalization, and the LM head run only on the
+terminal row in the draft step.
+
+For the first draft, supply the last target hidden row and the embedding of the
+first token selected from the target logits. The MTP cache has its own block
+table and paged buffers. Decode counts the row being appended in `seq_lens`.
+Pad tensor extents to multiples of 16 and set `seq_lens = 0` for inactive lanes.
+Logits are meaningful for active lanes in the logical batch. Serving owns token
+selection, target verification, and the committed cache length. An appended pair
+contains a target-selected token and its preceding target hidden state. The
+MTP-proposed token becomes a cache input once it has been selected by the target.
+When verification commits more than one new pair, the cache-only entry can
+fill the intermediate pairs before the next draft step.
+
+The standalone validation entries for the MTP kernels are
+`python models/qwen3_8_27b/prefill_mtp.py -p a2a3 --sim` and
+`python models/qwen3_8_27b/decode_mtp.py -p a2a3 --sim`.
+
 ## The operators
 
 The layer's core is the chunked delta rule, split the way the reference

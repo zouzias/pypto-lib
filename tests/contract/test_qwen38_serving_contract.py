@@ -47,11 +47,14 @@ def test_contract_publishes_the_advertised_capacities():
     assert CONTRACT.max_prefill_tokens_per_request == 32768
     assert CONTRACT.decode_batch_tile == 16
     assert CONTRACT.max_decode_batch_size == 128
+    assert CONTRACT.mtp_draft_tokens == config.MTP_DRAFT_TOKENS == 1
 
 
 @pytest.mark.parametrize(("module", "kernel", "host"), [
     ("prefill_text_fwd", "qwen3_prefill_text_fwd", "l3_prefill_fwd"),
     ("decode_fwd", "qwen3_decode_fwd", "l3_decode_fwd"),
+    ("prefill_mtp", "qwen3_prefill_mtp", "l3_prefill_mtp"),
+    ("decode_mtp", "qwen3_decode_mtp", "l3_decode_mtp"),
 ])
 def test_host_entry_preserves_argument_order_and_mutable_cache_directions(module, kernel, host):
     path = Path(config.__file__).parent / (module + ".py")

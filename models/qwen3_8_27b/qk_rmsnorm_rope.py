@@ -121,6 +121,55 @@ def build_kernel(tok_tile: int = TOK_TILE, spmd_blocks: int = SPMD_BLOCKS,
     return _qwen3_qk_rmsnorm_rope
 
 
+def build_k_kernel(input_width: int, col_offset: int, tok_tile: int, k_blocks: int, stage: int = HEAD_STAGE):
+    """Normalize and rotate the key heads in a projection buffer."""
+
+    @pl.jit.inline
+    def k_rmsnorm_rope(
+        inputs: pl.Tensor[[T_DYN, input_width], pl.BF16],
+        k_norm_w: pl.Tensor[[D], pl.BF16],
+        rope_cos: pl.Tensor[[T_DYN, ROT], pl.FP32],
+        rope_sin: pl.Tensor[[T_DYN, ROT], pl.FP32],
+        k_rot: pl.Tensor[[T_DYN, KV_WIDTH], pl.BF16],
+    ):
+        inputs.bind_dynamic(0, T_DYN)
+        rope_cos.bind_dynamic(0, T_DYN)
+        rope_sin.bind_dynamic(0, T_DYN)
+        k_rot.bind_dynamic(0, T_DYN)
+        tiles = pl.tensor.dim(inputs, 0) // tok_tile
+        k_w_row = pl.reshape(k_norm_w[:], [1, D])
+        aivs = pl.cast(pl.system.available_aiv_count(), pl.INDEX)
+        blocks = pl.min(pl.min(k_blocks, tiles * HKV), aivs)
+        for kb in pl.spmd(blocks, name_hint="k_rmsnorm_rope",
+                          allow_early_resolve=EARLY_RESOLVE):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            tasks = tiles * HKV
+            head_tiles = (tasks + workers - 1) // workers
+            start = kb * head_tiles
+            stop = pl.min(start + head_tiles, tasks)
+            for idx in pl.pipeline(start, stop, stage=stage):
+                ti = idx // HKV
+                kh = idx - ti * HKV
+                t0 = ti * tok_tile
+                k_gamma = pl.add(pl.cast(k_w_row, target_type=pl.FP32), 1.0)
+                k_c0 = col_offset + kh * D
+                k_x = pl.cast(inputs[t0 : t0 + tok_tile, k_c0 : k_c0 + D], target_type=pl.FP32)
+                k_ss = pl.row_sum(pl.mul(k_x, k_x))
+                k_inv = pl.rsqrt(pl.add(pl.mul(k_ss, D_INV), EPS), high_precision=True)
+                k_y = pl.col_expand_mul(pl.row_expand_mul(k_x, k_inv), k_gamma)
+                k_lo = k_y[:, 0:HALF]
+                k_hi = k_y[:, HALF:ROT]
+                k_rot_lo = pl.sub(pl.mul(k_lo, rope_cos[t0 : t0 + tok_tile, 0:HALF]),
+                                  pl.mul(k_hi, rope_sin[t0 : t0 + tok_tile, 0:HALF]))
+                k_rot_hi = pl.add(pl.mul(k_hi, rope_cos[t0 : t0 + tok_tile, HALF:ROT]),
+                                  pl.mul(k_lo, rope_sin[t0 : t0 + tok_tile, HALF:ROT]))
+                k_out = pl.concat(pl.concat(k_rot_lo, k_rot_hi), k_y[:, ROT:D])
+                k_rot[t0 : t0 + tok_tile, kh * D : kh * D + D] = pl.cast(k_out, target_type=pl.BF16, mode="rint")
+        return k_rot
+
+    return k_rmsnorm_rope
+
+
 def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
                        k_blocks: int = K_BLOCKS, stage: int = HEAD_STAGE,
                        inline: bool = False):
@@ -144,6 +193,8 @@ def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
     """
     from decode_projection import ATTN_QKV_WIDTH, QKV_K_BASE
 
+    rotate_k = build_k_kernel(ATTN_QKV_WIDTH, QKV_K_BASE, tok_tile, k_blocks, stage)
+
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_qk_rmsnorm_rope_fused(
         qkv: pl.Tensor[[T_DYN, ATTN_QKV_WIDTH], pl.BF16],
@@ -162,7 +213,6 @@ def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
         k_rot.bind_dynamic(0, T_DYN)
         t_dim = pl.tensor.dim(qkv, 0)
         q_w_row = pl.reshape(q_norm_w[:], [1, D])
-        k_w_row = pl.reshape(k_norm_w[:], [1, D])
         tiles = t_dim // tok_tile
 
         for qb in pl.spmd(q_blocks, name_hint="qk_rmsnorm_rope_fused_q",
@@ -186,26 +236,7 @@ def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
                 q_out = pl.concat(pl.concat(q_rot_lo, q_rot_hi), q_y[:, ROT:D])
                 q_rot[t0 : t0 + tok_tile, hh * D : hh * D + D] = pl.cast(q_out, target_type=pl.BF16, mode="rint")
 
-        for kb in pl.spmd(k_blocks, name_hint="qk_rmsnorm_rope_fused_k",
-                          allow_early_resolve=EARLY_RESOLVE):
-            for idx in pl.pipeline(kb, tiles * HKV, k_blocks, stage=stage):
-                ti = idx // HKV
-                kh = idx - ti * HKV
-                t0 = ti * tok_tile
-                k_gamma = pl.add(pl.cast(k_w_row, target_type=pl.FP32), 1.0)
-                k_c0 = QKV_K_BASE + kh * D
-                k_x = pl.cast(qkv[t0 : t0 + tok_tile, k_c0 : k_c0 + D], target_type=pl.FP32)
-                k_ss = pl.row_sum(pl.mul(k_x, k_x))
-                k_inv = pl.rsqrt(pl.add(pl.mul(k_ss, D_INV), EPS), high_precision=True)
-                k_y = pl.col_expand_mul(pl.row_expand_mul(k_x, k_inv), k_gamma)
-                k_lo = k_y[:, 0:HALF]
-                k_hi = k_y[:, HALF:ROT]
-                k_rot_lo = pl.sub(pl.mul(k_lo, rope_cos[t0 : t0 + tok_tile, 0:HALF]),
-                                  pl.mul(k_hi, rope_sin[t0 : t0 + tok_tile, 0:HALF]))
-                k_rot_hi = pl.add(pl.mul(k_hi, rope_cos[t0 : t0 + tok_tile, HALF:ROT]),
-                                  pl.mul(k_lo, rope_sin[t0 : t0 + tok_tile, HALF:ROT]))
-                k_out = pl.concat(pl.concat(k_rot_lo, k_rot_hi), k_y[:, ROT:D])
-                k_rot[t0 : t0 + tok_tile, kh * D : kh * D + D] = pl.cast(k_out, target_type=pl.BF16, mode="rint")
+        rotate_k(qkv, k_norm_w, rope_cos, rope_sin, k_rot)
         return q_rot, k_rot
 
     return _qwen3_qk_rmsnorm_rope_fused

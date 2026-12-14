@@ -73,6 +73,7 @@ if __package__:
         Qwen38TextContract,
         WeightSpec,
         make_text_contract,
+        mtp_weight_specs,
     )
 else:
     _REPO_ROOT = str(Path(__file__).resolve().parents[2])
@@ -89,6 +90,7 @@ else:
         Qwen38TextContract,
         WeightSpec,
         make_text_contract,
+        mtp_weight_specs,
     )
 
 
@@ -720,6 +722,54 @@ def prepare_qwen38_weights(
         checkpoint_weight_bytes=contract.memory.checkpoint_weight_bytes,
         resident_weight_bytes=contract.memory.resident_weight_bytes,
     )
+
+
+def load_mtp_weights(checkpoint_dir: str | Path, *, revision: str = ECO_REVISION) -> dict[str, torch.Tensor]:
+    """Load the optional MTP layer in kernel layout. Reuse the text embedding and LM head."""
+    from safetensors import safe_open
+
+    checkpoint_dir = Path(checkpoint_dir)
+    native = {}
+    with _shared_fetch_lock(checkpoint_dir):
+        _check_checkpoint_revision(checkpoint_dir, revision)
+        index = _load_checkpoint_index(checkpoint_dir)
+        shards: dict[str, list[WeightSpec]] = {}
+        for spec in mtp_weight_specs():
+            if spec.name not in index:
+                raise ValueError(f"checkpoint lacks MTP-1 tensor {spec.name}")
+            shards.setdefault(index[spec.name], []).append(spec)
+        _check_local_shards(checkpoint_dir, shards)
+        for shard, specs in shards.items():
+            with safe_open(checkpoint_dir / shard, framework="pt", device="cpu") as handle:
+                for spec in specs:
+                    tensor = prepare_contract_tensor(spec, handle.get_tensor(spec.name))
+                    if tensor is not None:
+                        native[spec.name] = tensor
+
+    layer = "mtp.layers.0."
+    weights = {
+        "hidden_norm_w": native["mtp.pre_fc_norm_hidden.weight"],
+        "embedding_norm_w": native["mtp.pre_fc_norm_embedding.weight"],
+        "fc_w": native["mtp.fc.weight"],
+        "norm_in_w": native[layer + "input_layernorm.weight"],
+        "norm_post_w": native[layer + "post_attention_layernorm.weight"],
+        "q_norm_w": native[layer + "self_attn.q_norm.weight"],
+        "k_norm_w": native[layer + "self_attn.k_norm.weight"],
+        "final_norm_w": native["mtp.norm.weight"],
+    }
+    for name, module in (("w_out", "self_attn.o_proj"), ("w_gate", "mlp.gate_proj"),
+                         ("w_up", "mlp.up_proj"), ("w_down", "mlp.down_proj")):
+        weights[name] = native[layer + module + ".weight"]
+        weights[name + "_scale"] = native[layer + module + ".weight_scale"]
+
+    # Suffix views reuse the same packed weights for the cache-only path.
+    for suffix in ("weight", "weight_scale"):
+        q, k, v = (native[layer + f"self_attn.{proj}_proj.{suffix}"] for proj in ("q", "k", "v"))
+        qkv = torch.cat((q, k, v), dim=0)
+        scale_suffix = "_scale" if suffix == "weight_scale" else ""
+        weights["w_qkv" + scale_suffix] = qkv
+        weights["w_kv" + scale_suffix] = qkv[q.shape[0]:]
+    return weights
 
 
 def load_text_weights(

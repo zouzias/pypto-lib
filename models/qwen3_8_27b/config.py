@@ -28,6 +28,7 @@ PREFILL_REQUEST_ALIGN = 256     # token alignment of each request within that ex
 MAX_PREFILL_TOKENS = 32768      # longest single prefill request
 DECODE_BATCH_TILE = 16          # decode batch granularity the projections pad up to
 MAX_DECODE_BATCH = 128          # most decode rows per rank
+MTP_DRAFT_TOKENS = 1            # draft tokens proposed per request per step
 
 
 @dataclass(frozen=True)
