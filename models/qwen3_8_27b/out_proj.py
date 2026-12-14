@@ -11,7 +11,10 @@ from math import gcd
 
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+if __package__:
+    from .config import QWEN3_8_27B
+else:
+    from config import QWEN3_8_27B
 
 # model config
 K = QWEN3_8_27B.value_width                 # contraction: H value heads of D

@@ -17,8 +17,12 @@ The two bf16 narrowings are the model's own cast sequence (`Qwen3_5RMSNormGated`
 """
 import pypto.language as pl
 
-from chunk_cumsum import CHUNK_TILE
-from config import GDN_QUANT, QWEN3_8_27B
+if __package__:
+    from .chunk_cumsum import CHUNK_TILE
+    from .config import GDN_QUANT, QWEN3_8_27B
+else:
+    from chunk_cumsum import CHUNK_TILE
+    from config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -259,18 +263,15 @@ def _gdn_gated_rmsnorm_bf16(
     return y
 
 
-def build_fanned_bf16_kernel(m: int, inline: bool = False):
-    """The decode form of the bf16-output variant: one task per token, and nothing else.
+def build_fanned_bf16_kernel(m: int, inline: bool = False, *, heads: int = H,
+                             core_dtype=pl.FP16, sigmoid_gate: bool = False):
+    """BF16 gated RMSNorm with one task per token and a SiLU or sigmoid output gate."""
+    H = heads
+    VAL_WIDTH = H * D
 
-    `build_fanned_kernel` needs a scratch and a second `pl.spmd` group only because of its
-    per-token scale: 16 FP32 scalars are one 64-byte line. This variant has no scale, so the
-    fan-out is the whole change -- one task per token, no fold, no hand-off.
-
-    Bit-identical to the body above: the same operations on the same token in the same order.
-    """
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_bf16_fanned(
-        o: pl.Tensor[[m, H, D], pl.FP16],
+        o: pl.Tensor[[m, H, D], core_dtype],
         z: pl.Tensor[[m, VAL_WIDTH], pl.BF16],
         norm_w: pl.Tensor[[D], pl.BF16],
         y: pl.Out[pl.Tensor[[m, VAL_WIDTH], pl.BF16]],
@@ -295,7 +296,11 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
 
                 zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
                 zf = pl.reshape(zf_run, [H, D])
-                gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
+                denominator = pl.add(pl.exp(pl.neg(zf)), 1.0)
+                if sigmoid_gate:
+                    gate = pl.recip(denominator)
+                else:
+                    gate = pl.div(zf, denominator)
                 y_bf = pl.cast(pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate),
                                target_type=pl.BF16, mode="rint")
                 y[r0 : r0 + 1, :] = pl.reshape(y_bf, [1, VAL_WIDTH])

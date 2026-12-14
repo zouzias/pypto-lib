@@ -32,8 +32,12 @@ incoming token.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from utils import _check, _report
+if __package__:
+    from .config import QWEN3_8_27B
+    from .utils import _check, _report
+else:
+    from config import QWEN3_8_27B
+    from utils import _check, _report
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
@@ -60,8 +64,12 @@ DEFAULT_CASES = (1, 5)
 C_TILE = 2048           # channels per task: the widest that does not straddle q/k/v
 TOK_TILE = 4            # tokens one task walks; see the table above
 
-def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
+def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE, *, key_heads: int = HG,
+                 value_heads: int = H, round_before_silu: bool = False):
     """The decode convolution at a given tiling; returns `(inline, jit)` forms."""
+    HG, H = key_heads, value_heads
+    KEY_WIDTH, VAL_WIDTH = HG * D, H * D
+    C = 2 * KEY_WIDTH + VAL_WIDTH
     if C % c_tile or KEY_WIDTH % c_tile:
         raise ValueError(f"c_tile={c_tile} must divide C={C} and KEY_WIDTH={KEY_WIDTH}, "
                          "so that no tile straddles the q/k/v boundaries")
@@ -131,6 +139,9 @@ def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
                         # silu as acc / (1 + exp(-acc)): one pass fewer than recip + mul,
                         # and the reciprocal is used once, so the divide simply removes an
                         # op. Same spelling as the prefill kernel.
+                        if round_before_silu:
+                            conv_bf = pl.cast(acc, pl.BF16, mode="rint")
+                            acc = pl.cast(conv_bf, pl.FP32)
                         den = pl.add(pl.exp(pl.neg(acc)), 1.0)
                         out_tile = pl.cast(pl.div(acc, den), target_type=pl.BF16, mode="rint")
                         if c0 < KEY_WIDTH:

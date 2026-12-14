@@ -11,9 +11,14 @@ g_sum[t, h] = sum over i <= t within the chunk of g[i, h]."""
 import pypto.language as pl
 import torch
 
-from config import QWEN3_8_27B
-from delta_rule_reference import cumsum_ref
-from reference import make_inputs, to_hT
+if __package__:
+    from .config import QWEN3_8_27B
+    from .delta_rule_reference import cumsum_ref
+    from .reference import make_inputs, to_hT
+else:
+    from config import QWEN3_8_27B
+    from delta_rule_reference import cumsum_ref
+    from reference import make_inputs, to_hT
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens

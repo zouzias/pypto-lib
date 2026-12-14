@@ -28,6 +28,7 @@ Files ending in `_draft.py` are works-in-progress and excluded from CI.
 | [DeepSeek V4.1 Flash](docs/models/deepseek_v4_1_flash/index.md) | Ascend A5 prefill and decode with MXFP8 projections, MXFP4 routed experts, and Engram embedding lookup. The directory also includes DSpark speculative decoding and a separately callable vision encoder. |
 | [GLM-5.3-Flash](docs/models/glm5_3_flash/index.md) | W8A8 prefill and decode on Ascend A2/A3, combining Kimi Delta Attention (KDA), NoPE-MLA attention, and MoE. The model also includes MTP and a vision encoder for images and video. |
 | [Qwen3.8-27B TP2 BF16](docs/models/qwen3_8_27b_bf16/index.md) | Unified TP2 BF16 prefill and decode on Ascend A2/A3 combining 48 Gated DeltaNet layers, 16 gated full-attention layers, NZ-packed SwiGLU FFNs, and a fused MTP3 speculative drafter. |
+| [Qwen4-35B-A3B](docs/models/qwen4_35b_a3b/index.md) | BF16 text prefill and greedy decode with PyTorch sparse attention and optional PyPTO Gated DeltaNet layers on Ascend A2/A3. |
 
 See the [model index](docs/models/index.md) for deployment configurations and
 the `pypto-serving` accuracy jobs run on relevant PRs.

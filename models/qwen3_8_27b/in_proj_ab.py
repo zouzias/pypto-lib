@@ -18,7 +18,10 @@ the decode value.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+if __package__:
+    from .config import QWEN3_8_27B
+else:
+    from config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -42,8 +45,11 @@ K_TILE = 256            # contraction step; bf16 halves the useful K tile
 AB_WIDTH = 2 * H
 
 
-def build_kernel(m_tile: int = M_TILE, k_tile: int = K_TILE, inline: bool = False):
+def build_kernel(m_tile: int = M_TILE, k_tile: int = K_TILE, inline: bool = False,
+                 *, hidden: int = K, heads: int = H):
     """The a/b projection at a given token tile; `t` must be a multiple of `m_tile`."""
+    K, H = hidden, heads
+    AB_WIDTH = 2 * H
     if k_tile <= 0 or K % k_tile:
         raise ValueError(f"k_tile must be a positive divisor of {K}")
 
@@ -61,19 +67,23 @@ def build_kernel(m_tile: int = M_TILE, k_tile: int = K_TILE, inline: bool = Fals
         t_dim = pl.tensor.dim(x, 0)
         # slot_num=1: the ring is sized by the tile crossing cube to vector, and
         # two slots of it do not fit the vector buffer (pypto#2903).
-        for blk in pl.spmd(t_dim // m_tile, name_hint="in_proj_ab",
+        tasks = t_dim // m_tile
+        blocks = pl.min(tasks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="in_proj_ab",
                            optimizations=[pl.cross_core_slot(slot_num=1)]):
-            m0 = blk * m_tile
-            acc = pl.matmul(x[m0 : m0 + m_tile, 0:k_tile], w_ab[:, 0:k_tile],
-                            b_trans=True, out_dtype=pl.FP32)
-            for kb in pl.pipeline(1, K // k_tile, stage=2):
-                k0 = kb * k_tile
-                acc = pl.matmul_acc(acc, x[m0 : m0 + m_tile, k0 : k0 + k_tile],
-                                    w_ab[:, k0 : k0 + k_tile], b_trans=True)
-            a_proj[m0 : m0 + m_tile, :] = pl.cast(acc[:, 0:H], target_type=pl.BF16,
-                                                  mode="rint")
-            b_proj[m0 : m0 + m_tile, :] = pl.cast(acc[:, H:AB_WIDTH], target_type=pl.BF16,
-                                                  mode="rint")
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(blk, tasks, workers):
+                m0 = task * m_tile
+                acc = pl.matmul(x[m0 : m0 + m_tile, 0:k_tile], w_ab[:, 0:k_tile],
+                                b_trans=True, out_dtype=pl.FP32)
+                for kb in pl.pipeline(1, K // k_tile, stage=2):
+                    k0 = kb * k_tile
+                    acc = pl.matmul_acc(acc, x[m0 : m0 + m_tile, k0 : k0 + k_tile],
+                                        w_ab[:, k0 : k0 + k_tile], b_trans=True)
+                a_proj[m0 : m0 + m_tile, :] = pl.cast(acc[:, 0:H], target_type=pl.BF16,
+                                                      mode="rint")
+                b_proj[m0 : m0 + m_tile, :] = pl.cast(acc[:, H:AB_WIDTH], target_type=pl.BF16,
+                                                      mode="rint")
         return a_proj, b_proj
 
     return _gdn_in_proj_ab
