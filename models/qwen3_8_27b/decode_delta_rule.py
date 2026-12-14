@@ -44,8 +44,12 @@ task would make a `[1, 1]` FP32 result -- four bytes, which is not a legal tile 
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from utils import _check, _report
+if __package__:
+    from .config import QWEN3_8_27B
+    from .utils import _check, _report
+else:
+    from config import QWEN3_8_27B
+    from utils import _check, _report
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
@@ -55,7 +59,6 @@ DSTATE_DYN = pl.dynamic("DSTATE_DYN")           # rows of the state pool
 H = QWEN3_8_27B.linear_num_value_heads          # value heads: v, beta, g and the state
 HG = QWEN3_8_27B.linear_num_key_heads           # QK heads; H // HG value heads share one
 D = QWEN3_8_27B.linear_value_head_dim           # head dimension, both state axes
-GRP = H // HG                                   # value heads sharing one key head
 L2_EPS = 1e-6                                   # inside the sqrt, not a clamp
 Q_SCALE = D ** -0.5
 
@@ -78,10 +81,14 @@ COL_REP_INV = 1.0 / COL_REP
 EARLY_RESOLVE = True
 
 
-def build_kernel(head_tile: int = HEAD_TILE):
-    """The decode recurrence at a given `HEAD_TILE`; returns `(inline, jit)` forms."""
+def build_kernel(head_tile: int = HEAD_TILE, *, key_heads: int = HG, value_heads: int = H):
+    """Build the inline and standalone decode recurrence for grouped 128-wide heads."""
+    H, HG = value_heads, key_heads
+    if HG < 1 or H < 1 or H % HG:
+        raise ValueError(f"value heads ({H}) must be a positive multiple of key heads ({HG})")
     if H % head_tile:
         raise ValueError(f"HEAD_TILE={head_tile} must divide H={H}")
+    GRP = H // HG
     inner = head_tile * LANES
     head_tasks = H // head_tile
 
@@ -232,17 +239,22 @@ def golden_step(q, k, v, beta, g, state, rows):
     """
     import torch
 
-    import reference
+    if __package__:
+        from . import reference
+    else:
+        import reference
 
-    tokens = q.shape[0]
+    tokens, key_heads, head_dim = q.shape
+    value_heads = v.shape[1]
+    group_size = value_heads // key_heads
     s = state.double().clone()
-    out = torch.zeros(tokens, H, D, dtype=torch.float64)
+    out = torch.zeros(tokens, value_heads, head_dim, dtype=torch.float64)
     for t in range(tokens):
         r = int(rows[t])
         qn = reference.l2norm(q[t], eps=L2_EPS) * Q_SCALE        # [HG, D], float64
         kn = reference.l2norm(k[t], eps=L2_EPS)
-        for h in range(H):
-            kh = h // GRP
+        for h in range(value_heads):
+            kh = h // group_size
             st = s[r, h] * torch.exp(g[t, h].double())           # [V, K]
             kv = (st * kn[kh].unsqueeze(0)).sum(dim=-1)          # [V]
             delta = (v[t, h].double() - kv) * beta[t, h].double()
@@ -262,11 +274,12 @@ def golden_gdn_decode_delta_rule(tensors):
 POOL_ROWS = 6
 
 
-def build_tensor_specs(tokens: int = 5, pool_rows: int = POOL_ROWS):
+def build_tensor_specs(tokens: int = 5, pool_rows: int = POOL_ROWS, *, key_heads: int = HG, value_heads: int = H):
     import torch
     from golden import TensorSpec
 
     bf, f16, f32, i32 = torch.bfloat16, torch.float16, torch.float32, torch.int32
+    H, HG = value_heads, key_heads
 
     def gen(offset):
         return torch.Generator().manual_seed(42 + offset)

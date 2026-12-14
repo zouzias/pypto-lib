@@ -16,6 +16,7 @@ tracked runnable set.
 | [glm5_3_flash](glm5_3_flash/index.md) | W8A8 prefill and decode on A2/A3 at TP8/EP8 or TP16/EP16, with hybrid KDA and NoPE-MLA attention, MoE, MTP, and a vision encoder | No model-specific job |
 | [qwen3_8_27b](qwen3_8_27b/index.md) | W8A8 Gated DeltaNet and gated-attention operators, decoder layers, and text entries with packed prefill cache ownership; model and serving integration are under development | No model-specific job |
 | [qwen3_8_27b_bf16](qwen3_8_27b_bf16/index.md) | Unified TP2 BF16 64-layer Qwen3.8-27B prefill/decode (48 GDN + 16 full GQA attention) with NZ-packed SwiGLU FFN, 1-bank snapshots, and fused MTP3 drafter | No model-specific job |
+| [qwen4_35b_a3b](qwen4_35b_a3b/index.md) | BF16 text prefill and cached greedy decode with PyTorch Qwen Sparse Attention and an optional PyPTO Gated DeltaNet decode recurrence | No model-specific job |
 
 Each page covers that directory's deployment configuration and how its files
 compose. The Qwen3-14B, V4-Flash MTP and Qwen3.8-27B pages also carry the

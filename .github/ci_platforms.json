@@ -9,5 +9,6 @@
   "models/glm5_3_flash/": ["a2a3"],
   "models/qwen3_14b/": ["a2a3"],
   "models/qwen3_8_27b/": ["a2a3"],
-  "models/qwen3_8_27b_bf16/": ["a2a3"]
+  "models/qwen3_8_27b_bf16/": ["a2a3"],
+  "models/qwen4_35b_a3b/": ["a2a3"]
 }
