@@ -64,6 +64,32 @@ path has been validated at a 2048-token extent with two concurrent requests.
 
 ## Optional MTP-1 drafting
 
+### pypto-serving integration
+
+The `preview/qwen3.8-27b` branch of `pypto-serving` serves the W8A8 target
+with ordinary autoregressive decoding. Enabling MTP requires a serving-side
+integration. The preview rejects both `--speculative-config` and
+`--num-speculative-tokens` for Qwen3.8-27B.
+
+1. Use a W8A8 checkpoint with the MTP weights and a `pypto-lib` checkout with
+   the MTP entries below. Set `PYPTO_LIB_ROOT=/path/to/pypto-lib` when launching
+   `pypto-serving` to select that checkout in place of its bundled submodule.
+2. Add an opt-in to the Qwen3.8 serving configuration and use
+   `QWEN3_8_27B_SERVING_CONTRACT.mtp_draft_tokens` to limit it to one draft
+   token per request per step. When enabled, load the MTP weights and have the
+   runner manage separate MTP K/V pools with a block table for each request.
+3. Wire target prefill to seed the MTP cache, then call the MTP decode entry
+   to propose one token. Verify that token with the target model and advance
+   the target attention cache, GDN state, and MTP cache only through the
+   committed sequence. Use the row and position rules below when passing
+   hidden states and next-token embeddings.
+4. Compare greedy serving output with MTP enabled and disabled using the same
+   prompts. Cover accepted and rejected drafts and prompts that span multiple
+   prefill chunks. Use the standalone simulator commands below to validate the
+   two MTP kernel entries independently of serving.
+
+### Kernel inputs and cache handoff
+
 The W8A8 checkpoint includes one full-attention MTP layer. Load it with
 `weights.load_mtp_weights(checkpoint_dir)` and reuse the target embedding table and
 LM head. The existing text weight loader can also be used independently of MTP.
