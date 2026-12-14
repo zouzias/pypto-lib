@@ -26,9 +26,10 @@ COPY_TILE = 512
 
 def build_kernel(rows: int):
     norm = rmsnorm.build_kernel(tok_tile=ROW_TILE, inline=True)
+    # One cube-to-vector slot avoids corrupted projection tiles on A2/A3.
     project = out_proj.build_kernel(
         rows, 2 * C, C, inline=True, m_tile=gcd(rows, 64),
-        name="mtp_fc", k_stagger=0, cluster_capped=True,
+        name="mtp_fc", k_stagger=0, ring_slots=1, cluster_capped=True,
     )
 
     @pl.jit.inline
