@@ -28,8 +28,10 @@ One task per `tok_tile` tokens, and the tile defaults to the padded decode batch
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from decode_projection import M_FRACTAL
+if __package__:
+    from .config import QWEN3_8_27B
+else:
+    from config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # decode tokens, one per sequence
@@ -49,11 +51,13 @@ EARLY_RESOLVE = True
 DEFAULT_CASES = (16, 32)
 
 # tiling
-TOK_TILE = M_FRACTAL    # tokens per task; the padded decode batch is a multiple of it
+TOK_TILE = 16    # tokens per task; the padded decode batch is a multiple of it
 
 
-def build_kernel(tok_tile: int = TOK_TILE, inline: bool = False):
+def build_kernel(tok_tile: int = TOK_TILE, inline: bool = False, *, heads: int = H, round_beta: bool = False):
     """The gate at a given token tile; `t` must be a multiple of `tok_tile`."""
+
+    H = heads
 
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_decode_gate(
@@ -70,22 +74,31 @@ def build_kernel(tok_tile: int = TOK_TILE, inline: bool = False):
         beta.bind_dynamic(0, T_DYN)
         g.bind_dynamic(0, T_DYN)
         t_dim = pl.tensor.dim(a_proj, 0)
-        for blk in pl.spmd(t_dim // tok_tile, name_hint="decode_gate",
+        tasks = t_dim // tok_tile
+        blocks = pl.min(tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="decode_gate",
                            allow_early_resolve=EARLY_RESOLVE):
-            t0 = blk * tok_tile
-            log_row = pl.cast(pl.reshape(a_log[:], [1, H]), target_type=pl.FP32)
-            bias_row = pl.cast(pl.reshape(dt_bias[:], [1, H]), target_type=pl.FP32)
-            decay_row = pl.neg(pl.exp(log_row))
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for task in pl.range(blk, tasks, workers):
+                t0 = task * tok_tile
+                log_row = pl.cast(pl.reshape(a_log[:], [1, H]), target_type=pl.FP32)
+                bias_row = pl.cast(pl.reshape(dt_bias[:], [1, H]), target_type=pl.FP32)
+                decay_row = pl.neg(pl.exp(log_row))
 
-            # sigmoid, where recip is right: there is no numerator to fold into a divide
-            bf = pl.cast(b_proj[t0 : t0 + tok_tile, :], target_type=pl.FP32)
-            beta[t0 : t0 + tok_tile, :] = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                # sigmoid, where recip is right: there is no numerator to fold into a divide
+                bf = pl.cast(b_proj[t0 : t0 + tok_tile, :], target_type=pl.FP32)
+                beta_tile = pl.recip(pl.add(pl.exp(pl.neg(bf)), 1.0))
+                if round_beta:
+                    beta_tile = pl.cast(beta_tile, pl.BF16, mode="rint")
+                    beta[t0 : t0 + tok_tile, :] = pl.cast(beta_tile, pl.FP32)
+                else:
+                    beta[t0 : t0 + tok_tile, :] = beta_tile
 
-            af = pl.cast(a_proj[t0 : t0 + tok_tile, :], target_type=pl.FP32)
-            shifted = pl.col_expand_add(af, bias_row)
-            soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
-            soft = pl.maximum(soft, shifted)
-            g[t0 : t0 + tok_tile, :] = pl.col_expand_mul(soft, decay_row)
+                af = pl.cast(a_proj[t0 : t0 + tok_tile, :], target_type=pl.FP32)
+                shifted = pl.col_expand_add(af, bias_row)
+                soft = pl.log(pl.add(pl.exp(pl.minimum(shifted, SOFTPLUS_LINEAR)), 1.0))
+                soft = pl.maximum(soft, shifted)
+                g[t0 : t0 + tok_tile, :] = pl.col_expand_mul(soft, decay_row)
         return beta, g
 
     return _gdn_decode_gate
@@ -95,7 +108,7 @@ gdn_decode_gate = build_kernel(inline=True)
 gdn_decode_gate_test = build_kernel()
 
 
-def build_tensor_specs(t: int = M_FRACTAL, h: int = H):
+def build_tensor_specs(t: int = TOK_TILE, h: int = H):
     import torch
     from golden import TensorSpec
 

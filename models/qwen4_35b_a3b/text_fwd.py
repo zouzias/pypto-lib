@@ -12,7 +12,6 @@ import argparse
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from models.qwen4_35b_a3b.config import CHECKPOINT, LINEAR_HEAD_DIM, LINEAR_KEY_HEADS, LINEAR_VALUE_HEADS
@@ -38,57 +37,76 @@ def load_checkpoint(checkpoint: str | Path):
 
 
 class PyptoGatedDeltaNet(nn.Module):
-    """Run the cached, single-token recurrence with the shared PyPTO operator."""
+    """Run Gated DeltaNet on PyPTO and publish its state to the Transformers cache."""
 
     def __init__(self, layer, dispatch):
         super().__init__()
         self.layer = layer
         self.dispatch = dispatch
+        self.w_ab = torch.cat((layer.in_proj_a.weight, layer.in_proj_b.weight)).detach()
+        self.conv_w = layer.conv1d.weight[:, 0, :].T.float().contiguous().detach()
+        self.state_row = torch.zeros(1, dtype=torch.int32)
 
     def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
-        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
-            apply_mask_to_padding_states,
-            causal_conv1d_forward,
-        )
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_mask_to_padding_states
+
+        from models.qwen4_35b_a3b.gdn import CONV_TAPS, QKV_WIDTH, TOKEN_TILE
 
         layer = self.layer
         layer_idx = layer.layer_idx
+        batch, live, hidden = hidden_states.shape
+        if batch != 1:
+            raise ValueError("PyPTO Gated DeltaNet expects one sequence")
+        x = apply_mask_to_padding_states(hidden_states, attention_mask)[0]
+        rows = (live + TOKEN_TILE - 1) // TOKEN_TILE * TOKEN_TILE
+        padded_x = x.new_zeros(rows, hidden)
+        padded_x[:live].copy_(x)
+
+        history = cache.get_conv_state(layer_idx, state_idx=0) if cache is not None else None
         state = cache.get_recurrent_state(layer_idx, state_idx=0) if cache is not None else None
-        if state is None or hidden_states.shape[1] != 1:
-            return layer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        # PyPTO consumes the newest three convolution rows and stores recurrent state in [V, K] order.
+        if history is None:
+            conv_state = x.new_zeros(1, CONV_TAPS - 1, QKV_WIDTH)
+        else:
+            conv_state = history[..., 1:].transpose(-1, -2).contiguous()
+        if state is None:
+            state_vk = torch.zeros((1, LINEAR_VALUE_HEADS, LINEAR_HEAD_DIM, LINEAR_HEAD_DIM), dtype=torch.float32)
+        else:
+            state_vk = state.transpose(-1, -2).contiguous()
 
-        x = apply_mask_to_padding_states(hidden_states, attention_mask)
-        qkv = layer.in_proj_qkv(x).transpose(1, 2)
-        qkv = causal_conv1d_forward(layer.conv1d, qkv, cache, layer_idx, activation=layer.activation, **kwargs)
-        q, k, v = qkv.squeeze(-1).split((layer.key_dim, layer.key_dim, layer.value_dim), dim=1)
-        batch = x.shape[0]
-        q = q.reshape(batch, LINEAR_KEY_HEADS, LINEAR_HEAD_DIM).contiguous()
-        k = k.reshape(batch, LINEAR_KEY_HEADS, LINEAR_HEAD_DIM).contiguous()
-        v = v.reshape(batch, LINEAR_VALUE_HEADS, LINEAR_HEAD_DIM).contiguous()
-        beta = layer.in_proj_b(x).squeeze(1).sigmoid().float()
-        a = layer.in_proj_a(x).squeeze(1).float()
-        g = -layer.A_log.float().exp() * F.softplus(a + layer.dt_bias)
-        rows = torch.arange(batch, dtype=torch.int32)
-
-        # Transformers stores [key, value] and PyPTO stores [value, key].
-        state_vk = state.transpose(-1, -2).contiguous()
-        out = torch.empty(v.shape, dtype=torch.float16)
-        self.dispatch(q, k, v, beta, g, rows, state_vk, out)
-        cache.update_recurrent_state(state_vk.transpose(-1, -2).contiguous(), layer_idx)
-        z = layer.in_proj_z(x).reshape(-1, LINEAR_HEAD_DIM)
-        out = layer.norm(out.reshape(-1, LINEAR_HEAD_DIM).to(z.dtype), z)
-        return layer.out_proj(out.reshape(batch, 1, layer.value_dim))
+        qkv = x.new_empty(rows, QKV_WIDTH)
+        out = x.new_empty(rows, hidden)
+        self.dispatch(
+            padded_x, layer.in_proj_qkv.weight, layer.in_proj_z.weight, self.w_ab,
+            self.conv_w, layer.A_log, layer.dt_bias, layer.norm.weight, layer.out_proj.weight,
+            self.state_row, live, conv_state, state_vk, qkv, out,
+        )
+        if cache is not None:
+            cache.update_conv_state(qkv[:live].T.unsqueeze(0), layer_idx, conv_kernel_size=CONV_TAPS)
+            cache.update_recurrent_state(state_vk.transpose(-1, -2).contiguous(), layer_idx)
+        return out[:live].unsqueeze(0)
 
 
-def use_pypto_decode(model, dispatch):
-    """Install PyPTO Gated DeltaNet decode on a CPU-resident BF16 text model."""
-    config = model.config
-    geometry = (config.linear_num_key_heads, config.linear_num_value_heads,
-                config.linear_key_head_dim, config.linear_value_head_dim)
-    if geometry != (LINEAR_KEY_HEADS, LINEAR_VALUE_HEADS, LINEAR_HEAD_DIM, LINEAR_HEAD_DIM):
-        raise ValueError(f"Unsupported Gated DeltaNet geometry for PyPTO decode: {geometry}")
+def use_pypto_gdn(model, worker, config):
+    """Install PyPTO Gated DeltaNet on a CPU-resident BF16 text model."""
+    from models.qwen4_35b_a3b.gdn import CONV_TAPS, build_kernel
+
+    model_config = model.config
+    geometry = (model_config.linear_num_key_heads, model_config.linear_num_value_heads,
+                model_config.linear_key_head_dim, model_config.linear_value_head_dim,
+                model_config.linear_conv_kernel_dim)
+    if geometry != (LINEAR_KEY_HEADS, LINEAR_VALUE_HEADS, LINEAR_HEAD_DIM, LINEAR_HEAD_DIM, CONV_TAPS):
+        raise ValueError(f"Unsupported Gated DeltaNet geometry for PyPTO: {geometry}")
+    if (model_config.hidden_size % 32 or model_config.hidden_act != "silu"
+            or model_config.output_gate_type != "sigmoid" or model_config.rms_norm_eps != 1e-6):
+        raise ValueError("Unsupported hidden width, activations, or RMSNorm epsilon for PyPTO Gated DeltaNet")
     if model.device.type != "cpu" or model.dtype != torch.bfloat16:
-        raise ValueError("PyPTO decode requires CPU-resident BF16 model weights")
+        raise ValueError("PyPTO Gated DeltaNet requires CPU-resident BF16 model weights")
+
+    def dispatch(*args):
+        compiled = build_kernel(*args[0].shape).compile(config=config)
+        worker.run(compiled, *args)
+
     for layer in model.model.layers:
         if layer.layer_type == "linear_attention":
             layer.linear_attn = PyptoGatedDeltaNet(layer.linear_attn, dispatch)
@@ -118,25 +136,20 @@ def main():
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
     parser.add_argument("--decode-steps", type=int, default=0)
     execution = parser.add_mutually_exclusive_group()
-    execution.add_argument("--sim", action="store_true", help="Run the GDN decode recurrence on the simulator")
-    execution.add_argument("-d", "--device", type=int, help="Run the GDN decode recurrence on Ascend A2/A3")
+    execution.add_argument("--sim", action="store_true", help="Run Gated DeltaNet layers on the simulator")
+    execution.add_argument("-d", "--device", type=int, help="Run Gated DeltaNet layers on Ascend A2/A3")
     args = parser.parse_args()
     if args.decode_steps < 0:
         parser.error("--decode-steps must be nonnegative")
-    if (args.sim or args.device is not None) and args.decode_steps == 0:
-        parser.error("PyPTO decode requires --decode-steps of at least one")
     model = load_checkpoint(args.checkpoint)
 
     if args.sim or args.device is not None:
         from golden import normalize_config
         from pypto.runtime import ChipWorker
 
-        from models.qwen4_35b_a3b.decode_gdn import decode_delta_rule
-
         config = normalize_config(dict(backend_type="a2a3", execution_mode=args.sim, device_id=args.device or 0))
-        compiled = decode_delta_rule.compile(config=config)
-        with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            use_pypto_decode(model, worker.register(compiled))
+        with ChipWorker(config=config) as worker:
+            use_pypto_gdn(model, worker, config)
             generated, logits = text_forward(model, args.tokens, decode_steps=args.decode_steps)
     else:
         generated, logits = text_forward(model, args.tokens, decode_steps=args.decode_steps)

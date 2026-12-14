@@ -81,7 +81,8 @@ COL_REP_INV = 1.0 / COL_REP
 EARLY_RESOLVE = True
 
 
-def build_kernel(head_tile: int = HEAD_TILE, *, key_heads: int = HG, value_heads: int = H):
+def build_kernel(head_tile: int = HEAD_TILE, *, key_heads: int = HG, value_heads: int = H,
+                 output_dtype=pl.FP16):
     """Build the inline and standalone decode recurrence for grouped 128-wide heads."""
     H, HG = value_heads, key_heads
     if HG < 1 or H < 1 or H % HG:
@@ -100,7 +101,7 @@ def build_kernel(head_tile: int = HEAD_TILE, *, key_heads: int = HG, value_heads
         g: pl.Tensor[[T_DYN, H], pl.FP32],
         state_rows: pl.Tensor[[T_DYN], pl.INT32],
         state: pl.InOut[pl.Tensor[[DSTATE_DYN, H, D, D], pl.FP32]],
-        o: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
+        o: pl.Out[pl.Tensor[[T_DYN, H, D], output_dtype]],
     ):
         """`state_rows` must name a distinct pool row per token; the tasks are independent."""
         q.bind_dynamic(0, T_DYN)
@@ -211,7 +212,7 @@ def build_kernel(head_tile: int = HEAD_TILE, *, key_heads: int = HG, value_heads
                     rowed = pl.transpose(pl.row_expand_mul(wide, out_col), 0, 1)
                     ocol = h * D + v0
                     out_rows[t : t + 1, ocol : ocol + V_TILE] = pl.cast(
-                        pl.slice(rowed, [1, V_TILE], [0, 0]), target_type=pl.FP16, mode="rint")
+                        pl.slice(rowed, [1, V_TILE], [0, 0]), target_type=output_dtype, mode="rint")
         return state, o
 
     return pl.jit.inline(_gdn_decode_delta_rule), pl.jit(_gdn_decode_delta_rule)
