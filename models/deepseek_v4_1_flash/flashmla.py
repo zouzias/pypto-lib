@@ -17,11 +17,11 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import (
-    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from o_proj import mx_o_projection
 from quant import MX_GROUP
+from utils import materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
@@ -34,12 +34,19 @@ PADDED = pl.dynamic("flashmla_padded")
 PREFILL_KV_ROWS = pl.dynamic("flashmla_kv_rows")
 KERNEL_DIR = Path(__file__).parent / "kernels"
 FUSED_SOURCE = KERNEL_DIR / "sparse_attention.cpp"
+# Reuse softmax row values on short decode spans. A larger program
+# keeps the general vector schedule, including its window masks.
+DECODE_SOURCE = FUSED_SOURCE
+if DECODE_MAX_TOKENS <= 512:
+    DECODE_SOURCE = materialize_kernel_source(
+        '#define MLA_REUSE_ROWS\n#include "sparse_attention.cpp"\n', FUSED_SOURCE,
+    )
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include",
             CANN / "asc/include/basic_api", CANN / "include")
 
 
-@pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
+@pl.jit.extern(core_type="mixed", aic_source=DECODE_SOURCE, aiv_source=DECODE_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def decode_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
@@ -142,19 +149,6 @@ def merge_prefill_indices(merged: pl.Tensor, window: pl.Tensor, selected: pl.Ten
                     scalar_write = pl.tile.write(scalar_slots, [0, col], scalar_index)
                 pl.store(scalar_slots, [row, 128], merged)
     return merged
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_attention_projection(
-    q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
-    output: pl.Tensor, active: pl.Scalar[pl.INT32],
-):
-    payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
-    scale_rows = pl.max(16, (active + 15) // 16 * 16)
-    scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-    prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, active)
-    return mx_o_projection(payload, scales, wa, sa, wb, sb, output, active, prefill=True)
 
 
 @pl.jit(auto_scope=False)

@@ -19,7 +19,7 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from config import BLOCK_SIZE, FLASH as M, T_DYN, WINDOW_CACHE_BYTES
+from config import BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, FLASH as M, MOE_TOKENS, T_DYN, WINDOW_CACHE_BYTES
 from gate import MEGA_GATE_MAX_SPLITS
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from rmsnorm import _rms_norm_rows, golden_rms_norm
@@ -43,6 +43,7 @@ NORM_EPS = M.rms_norm_eps
 MIX_PAD = 32
 PRE_NORM_T_TILE = 4
 PRE_NORM_STORE_T_TILE = 2
+PADDING_ROW_TILE = 8
 
 LANES = 64
 PROJECTION_SPLITS = 16
@@ -85,6 +86,27 @@ def _mhc_project(
     ...
 
 
+FULL_PROJECT_SOURCE = materialize_kernel_source(
+    f'#define MHC_QKV\n#define MHC_FIXED_ROWS {MOE_TOKENS}\n#include "mhc.cpp"\n',
+    MHC_SOURCE, MHC_SOURCE.parent / "qkv.cpp",
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=FULL_PROJECT_SOURCE, aiv_source=FULL_PROJECT_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mhc_project_full(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
+    residual_mix: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    weights: pl.Tensor, kv_norm: pl.Tensor, rope: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
+    window: pl.InOut[pl.Tensor], next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def mhc_project(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor,
@@ -102,12 +124,21 @@ def mhc_project(
     rows = pl.tensor.dim(previous, 0)
     workspace_rows = (rows + 63) // 64 * 64
     workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
-        _mhc_project(
-            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-            weights, kv_norm, rope, positions, slots, window, next_residual, next_pre, next_post,
-            next_mix, payload, normalized, workspace, scales, query,
-        )
+    if (MOE_TOKENS <= 1024 and rows == MOE_TOKENS and pl.tensor.dim(residual, 0) >= MOE_TOKENS
+            and pl.tensor.dim(query, 0) == MOE_TOKENS and pl.system.available_cluster_count() == 32):
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project_full"):
+            _mhc_project_full(
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                weights, kv_norm, rope, positions, slots, window, next_residual, next_pre, next_post,
+                next_mix, payload, normalized, workspace, scales, query,
+            )
+    else:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
+            _mhc_project(
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                weights, kv_norm, rope, positions, slots, window, next_residual, next_pre, next_post,
+                next_mix, payload, normalized, workspace, scales, query,
+            )
 
 
 MHC_GATE_SOURCE = materialize_kernel_source(
@@ -131,6 +162,7 @@ def _mhc_gate(
     indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
     payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
     active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
 ):
     ...
 
@@ -148,6 +180,7 @@ def mhc_gate(
     indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
     active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
     experts: pl.constexpr, capacity: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], peers: pl.constexpr, balanced_slots: pl.constexpr,
 ):
     """Publish normalized rows and their selected routes using one workspace."""
     rows = pl.tensor.dim(previous, 0)
@@ -160,15 +193,11 @@ def mhc_gate(
             previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
             gate_weight, bias, l2p, rc, moe_workspace, next_residual, next_pre_mix, next_post_mix,
             next_residual_mix, normalized, workspace, indices, weights,
-            payload_offset, scale_offset, 1, active, table_offset, seed,
+            payload_offset, scale_offset, 1, active, table_offset, seed, rank, peers, balanced_slots,
         )
 
 
-@pl.jit.extern(
-    core_type="mixed", aic_source=MHC_SOURCE, aiv_source=MHC_SOURCE,
-    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
-)
-def _mega_mhc(
+def _mega_mhc_abi(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
     post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
     scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
@@ -181,6 +210,27 @@ def _mega_mhc(
     ...
 
 
+def _bind_mhc(name: str, rows: int = 0):
+    """Publish the standalone HC ABI with a dynamic row count or a checked prefix."""
+    source = MHC_SOURCE
+    if rows:
+        source = materialize_kernel_source(f'#define MHC_FIXED_ROWS {rows}\n#include "mhc.cpp"\n', MHC_SOURCE)
+    kernel = pl.jit.extern(
+        core_type="mixed", aic_source=source, aiv_source=source, dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+    )(_mega_mhc_abi)
+    kernel.__name__ = name
+    return kernel
+
+
+# Specialize up to two 256-row tiles. Longer batches use the
+# general HC entry to limit the number of active instruction streams.
+FIXED_HC_ROW_LIMIT = 512
+DRAFT_MHC_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
+_mega_mhc = _bind_mhc("_mega_mhc")
+_target_mhc = _bind_mhc("_target_mhc", MOE_TOKENS)
+_draft_mhc = _bind_mhc("_draft_mhc", DRAFT_MHC_ROWS)
+
+
 @pl.jit.inline(auto_scope=False)
 def mega_mhc(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
@@ -190,17 +240,32 @@ def mega_mhc(
     next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
 ) -> pl.Scalar[pl.TASK_ID]:
-    """Publish lazy HC state, BF16 normalization and MXFP8 activations, returning the producer task."""
+    """Publish lazy HC state and normalized activations for the live rows."""
     rows = pl.tensor.dim(previous, 0)
     workspace_rows = (rows + 63) // 64 * 64
     workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
     # FFTS notifications need all available clusters to participate.
     workers = pl.system.available_cluster_count()
-    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc") as ready:
-        _mega_mhc(
-            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-            next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
-        )
+    complete = workers == 32 and pl.tensor.dim(residual, 0) >= rows
+    ready = pl.system.task_invalid()
+    if MOE_TOKENS <= FIXED_HC_ROW_LIMIT and rows == MOE_TOKENS and complete:
+        with pl.spmd(workers, sync_start=True, name_hint="target_mhc") as ready:
+            _target_mhc(
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
+            )
+    elif DRAFT_MHC_ROWS <= FIXED_HC_ROW_LIMIT and rows == DRAFT_MHC_ROWS and complete:
+        with pl.spmd(workers, sync_start=True, name_hint="draft_mhc") as ready:
+            _draft_mhc(
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
+            )
+    else:
+        with pl.spmd(workers, sync_start=True, name_hint="mega_mhc") as ready:
+            _mega_mhc(
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
+            )
     return ready
 
 
@@ -270,27 +335,27 @@ def _hc_pre_reduce_mix(
         sums = pl.reshape(pl.tile.col_sum(flat), [4 * MIX_HC])
         square_blocks = pl.load(squares, [0, first], [PROJECTION_SPLITS, 8], valid_shape=[PROJECTION_SPLITS, 4], target_memory=pl.Mem.Vec)
         square = pl.reshape(pl.tile.col_sum(square_blocks), [8])
-        pre_values = pl.create_tile([16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        post_values = pl.create_tile([16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        pre_values = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        post_values = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         dest = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         with pl.reg_scope(auto_sync=False):
             pl.reg.mem_bar("VST_VLD")
-            small = pl.reg.full_mask(lanes=16)
+            small = pl.reg.active_mask(16, lanes=64)
             full = pl.reg.full_mask(lanes=64)
-            lane = pl.reg.index_gen(0, lanes=16, dtype=pl.UINT32)
-            col = pl.reg.bitwise_and(lane, pl.reg.broadcast(3, lanes=16, dtype=pl.UINT32), small)
+            lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+            col = pl.reg.bitwise_and(lane, pl.reg.broadcast(3, lanes=64, dtype=pl.UINT32), small)
             tk = pl.reg.shift_rights(lane, 2, small)
             index = pl.reg.add(pl.reg.shift_lefts(tk, 4, small), pl.reg.shift_lefts(tk, 3, small), small)
             index = pl.reg.add(index, col, small)
             post_index = pl.reg.adds(index, 4, small)
             sq = pl.reg.gather(square, tk, small)
             variance = pl.reg.adds(pl.reg.muls(sq, HC_DIM_INV, small), NORM_EPS, small)
-            one = pl.reg.broadcast(1.0, lanes=16, dtype=pl.FP32)
+            one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
             inverse = pl.reg.sqrt(pl.reg.div(one, variance, small), small)
             b0 = pl.reg.gather(bias, col, small)
             b1 = pl.reg.gather(bias, pl.reg.adds(col, 4, small), small)
-            s0 = pl.reg.broadcast(pl.reg.load(scale_values, 0, lanes=1), lanes=16, dtype=pl.FP32)
-            s1 = pl.reg.broadcast(pl.reg.load(scale_values, 1, lanes=1), lanes=16, dtype=pl.FP32)
+            s0 = pl.reg.broadcast(pl.reg.load(scale_values, 0, lanes=1), lanes=64, dtype=pl.FP32)
+            s1 = pl.reg.broadcast(pl.reg.load(scale_values, 1, lanes=1), lanes=64, dtype=pl.FP32)
             v0 = pl.reg.mul(pl.reg.gather(sums, index, small), inverse, small)
             v1 = pl.reg.mul(pl.reg.gather(sums, post_index, small), inverse, small)
             pre_val = pl.reg.add(pl.reg.mul(v0, s0, small), b0, small)
@@ -305,16 +370,14 @@ def _hc_pre_reduce_mix(
             post_sig = pl.reg.div(one, post_denom, small)
             _pre = pl.reg.store(pre_values, 0, pl.reg.adds(pre_sig, HC_EPS, small), small)
             _post = pl.reg.store(post_values, 0, pl.reg.muls(post_sig, 2.0, small), small)
-            idx = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-            inner = pl.reg.bitwise_and(idx, pl.reg.broadcast(15, lanes=64, dtype=pl.UINT32), full)
-            token = pl.reg.bitwise_and(idx, pl.reg.broadcast(48, lanes=64, dtype=pl.UINT32), full)
-            tk16 = pl.reg.shift_rights(idx, 4, full)
+            inner = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=64, dtype=pl.UINT32), full)
+            token = pl.reg.bitwise_and(lane, pl.reg.broadcast(48, lanes=64, dtype=pl.UINT32), full)
+            tk16 = pl.reg.shift_rights(lane, 4, full)
             comb_index = pl.reg.add(pl.reg.shift_lefts(tk16, 4, full), pl.reg.shift_lefts(tk16, 3, full), full)
             comb_index = pl.reg.add(comb_index, pl.reg.adds(inner, 8, full), full)
             sqw = pl.reg.gather(square, tk16, full)
             varw = pl.reg.adds(pl.reg.muls(sqw, HC_DIM_INV, full), NORM_EPS, full)
-            one_w = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-            invw = pl.reg.sqrt(pl.reg.div(one_w, varw, full), full)
+            invw = pl.reg.sqrt(pl.reg.div(one, varw, full), full)
             b2 = pl.reg.gather(bias, pl.reg.adds(inner, 8, full), full)
             s2 = pl.reg.broadcast(pl.reg.load(scale_values, 2, lanes=1), lanes=64, dtype=pl.FP32)
             raw = pl.reg.mul(pl.reg.gather(sums, comb_index, full), invw, full)
@@ -322,8 +385,8 @@ def _hc_pre_reduce_mix(
             colw = pl.reg.bitwise_and(inner, pl.reg.broadcast(3, lanes=64, dtype=pl.UINT32), full)
             roww = pl.reg.shift_rights(inner, 2, full)
             perm = pl.reg.add(pl.reg.add(token, pl.reg.shift_lefts(colw, 2, full), full), roww, full)
-            perm1 = pl.reg.bitwise_xor(idx, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
-            perm2 = pl.reg.bitwise_xor(idx, pl.reg.broadcast(2, lanes=64, dtype=pl.UINT32), full)
+            perm1 = pl.reg.bitwise_xor(lane, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), full)
+            perm2 = pl.reg.bitwise_xor(lane, pl.reg.broadcast(2, lanes=64, dtype=pl.UINT32), full)
             maximum_pair = pl.reg.maximum(value, pl.reg.gather_lanes(value, perm1), full)
             maximum = pl.reg.maximum(maximum_pair, pl.reg.gather_lanes(maximum_pair, perm2), full)
             value = pl.reg.exp(pl.reg.sub(value, maximum, full), full)
@@ -346,9 +409,9 @@ def _hc_pre_reduce_mix(
                 cur = pl.reg.gather_lanes(tr, perm)
                 cur = pl.yield_(cur)
             _mix = pl.reg.store(dest, 0, cur, full)
-        pre_tile = pl.set_validshape(pl.reshape(pre_values, [1, 16]), 1, live * 4)
+        pre_tile = pl.set_validshape(pl.reshape(pre_values, [1, 64]), 1, live * 4)
         pl.store(pre_tile, [0, first * 4], pre_flat)
-        post_tile = pl.set_validshape(pl.reshape(post_values, [1, 16]), 1, live * 4)
+        post_tile = pl.set_validshape(pl.reshape(post_values, [1, 64]), 1, live * 4)
         pl.store(post_tile, [0, first * 4], post_flat)
         mix_tile = pl.set_validshape(pl.reshape(dest, [4, 16]), live, 16)
         pl.store(mix_tile, [first, 0], out)
@@ -513,9 +576,15 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        for row in pl.spmd(tokens, name_hint="zero_bf16_padding"):
-            if row >= valid_rows:
-                x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        tiles = (tokens - valid_rows + PADDING_ROW_TILE - 1) // PADDING_ROW_TILE
+        workers = pl.min(pl.min(tiles, 32), pl.system.available_aiv_count())
+        for worker in pl.spmd(workers, name_hint="zero_bf16_padding"):
+            for first in pl.range(valid_rows + worker * PADDING_ROW_TILE, tokens, workers * PADDING_ROW_TILE):
+                if first + PADDING_ROW_TILE <= tokens:
+                    x[first : first + PADDING_ROW_TILE, 0:D] = pl.full([PADDING_ROW_TILE, D], dtype=pl.BF16, value=0.0)
+                else:
+                    for row in pl.range(pl.max(first, valid_rows), tokens):
+                        x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
 @pl.jit.incore
@@ -1506,31 +1575,33 @@ _QUERY_COLS = M.num_attention_heads * M.head_dim
 
 @pl.jit
 def _validate_mhc_project(
-    previous: pl.Tensor[[PROJECT_ROWS, D], pl.BF16],
-    residual: pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16],
-    pre_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
-    prev_post_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32],
-    prev_residual_mix: pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
     hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[3], pl.FP32],
     hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
     attn_norm_weight: pl.Tensor[[D], pl.BF16],
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm: pl.Tensor[[M.head_dim], pl.BF16],
-    rope: pl.Tensor[[PROJECT_ROWS, M.qk_rope_head_dim], pl.FP32],
-    positions: pl.Tensor[[PROJECT_ROWS], pl.INT32],
-    window_slots: pl.Tensor[[PROJECT_ROWS], pl.INT32],
+    rope: pl.Tensor[[T_DYN, M.qk_rope_head_dim], pl.FP32],
+    positions: pl.Tensor[[T_DYN], pl.INT32],
+    window_slots: pl.Tensor[[T_DYN], pl.INT32],
     window: pl.InOut[pl.Tensor[[1, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    next_residual: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, D], pl.BF16]],
-    next_pre_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
-    next_post_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, 1], pl.FP32]],
-    next_residual_mix: pl.Out[pl.Tensor[[PROJECT_ROWS, HC_MULT, HC_MULT], pl.FP32]],
-    query: pl.Out[pl.Tensor[[PROJECT_ROWS, _QUERY_COLS], pl.BF16]],
+    next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    query: pl.Out[pl.Tensor[[T_DYN, _QUERY_COLS], pl.BF16]],
 ):
     """Check the linked projection and the HC state used by the next FFN."""
-    norm = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.BF16)
-    payload = pl.create_tensor([PROJECT_ROWS, D], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([D // 64, PROJECT_ROWS], dtype=pl.INT16)
+    previous.bind_dynamic(0, T_DYN)
+    rows = pl.tensor.dim(previous, 0)
+    norm = pl.create_tensor([rows, D], dtype=pl.BF16)
+    payload = pl.create_tensor([rows, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([D // 64, rows], dtype=pl.INT16)
     mhc_project(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -1540,11 +1611,10 @@ def _validate_mhc_project(
     return window, next_residual, next_pre_mix, next_post_mix, next_residual_mix, query
 
 
-def build_mhc_project_specs():
+def build_mhc_project_specs(rows=PROJECT_ROWS):
     from golden import TensorSpec
     from qkv_proj_rope import zero_qkv_proj_weights
 
-    rows = PROJECT_ROWS
     specs = build_l2_mega_mhc_specs(rows)
     # Signed unit activations and one-hot projection rows make the
     # intermediate BF16 rounding points exactly representable in MXFP8.
@@ -1633,6 +1703,7 @@ def _validate_mhc_gate(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, moe_workspace,
         _MHC_MOE_PAYLOAD_OFFSET, _MHC_MOE_SCALE_OFFSET,
         gate_weight, gate_bias, l2p, counts, indices, weights, num_tokens, 0, 7, _GATE_EXPERTS, _GATE_ROWS,
+        0, 1, 0,
     )
     return next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, moe_workspace, indices, weights
 
@@ -1880,10 +1951,11 @@ if __name__ == "__main__":
         shapes = [(args.batch, args.sequence)]
         if name == "head" and not explicit_shape and not args.golden_data and not args.runtime_dir:
             shapes = [(rows, 1) for rows in (8, 9, 33)]
+        default_mhc = name == "megamhc" and not explicit_shape and not args.golden_data and not args.runtime_dir
+        if default_mhc and not args.compile_only:
+            shapes.extend((rows, 1) for rows in (MOE_TOKENS, DRAFT_MHC_ROWS) if rows <= FIXED_HC_ROW_LIMIT)
         for batch, sequence in shapes:
-            active_cases = (-1,)
-            if name == "megamhc" and not explicit_shape and not args.golden_data and not args.runtime_dir:
-                active_cases = (-1, 16)
+            active_cases = (-1, 16) if default_mhc and batch == args.batch else (-1,)
             for active_rows in active_cases:
                 label = f"rows={batch * sequence}" if active_rows < 0 else f"rows={active_rows}/{batch * sequence}"
                 print(f"[HC] {name} {label}", flush=True)
@@ -1910,25 +1982,29 @@ if __name__ == "__main__":
                     failures.append(f"{name}[{label}]: {result.error or 'validation failed'}")
                 if args.compile_only:
                     break
-        if name == "megamhc" and not explicit_shape and not args.golden_data and not args.runtime_dir:
+        if default_mhc:
             projection_checks = {
                 key: compare_fn[key] for key in ("next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix")
             }
-            print(f"[HC] mhc_project rows={PROJECT_ROWS}", flush=True)
-            projection = run(
-                a5_default_runtime="host_build_graph",
-                fn=_validate_mhc_project,
-                specs=build_mhc_project_specs(),
-                golden_fn=golden_mhc_project,
-                config=config,
-                rtol=1e-3,
-                atol=1e-3,
-                compare_fn=projection_checks,
-                compile_only=args.compile_only,
-                save_data=args.save_data,
-            )
-            if not projection.passed:
-                failures.append(f"mhc_project: {projection.error or 'validation failed'}")
+            project_cases = [PROJECT_ROWS]
+            if not args.compile_only and PROJECT_ROWS < MOE_TOKENS <= BLOCK_SIZE:
+                project_cases.append(MOE_TOKENS)
+            for rows in project_cases:
+                print(f"[HC] mhc_project rows={rows}", flush=True)
+                projection = run(
+                    a5_default_runtime="host_build_graph",
+                    fn=_validate_mhc_project,
+                    specs=build_mhc_project_specs(rows),
+                    golden_fn=golden_mhc_project,
+                    config=config,
+                    rtol=1e-3,
+                    atol=1e-3,
+                    compare_fn=projection_checks,
+                    compile_only=args.compile_only,
+                    save_data=args.save_data,
+                )
+                if not projection.passed:
+                    failures.append(f"mhc_project[{rows}]: {projection.error or 'validation failed'}")
             moe_active = 16
             print(f"[HC] megamhc_moe rows={moe_active}/{args.batch * args.sequence}", flush=True)
             moe_compare = {

@@ -34,12 +34,13 @@ from mega_moe import (
 )
 from input_pack import pack_x_hc
 from decode_moe import (
-    BALANCED_ROUTING, REQUESTED_DRAFT_LOGICAL_EXPERTS,
+    BALANCED_ROUTING, NATIVE_EPLB_DECODE, REQUESTED_DRAFT_LOGICAL_EXPERTS, decode_ffn_kernel,
     initialize_balanced_routes, resolve_logical_experts,
     route_decode_megamoe, route_decode_megamoe_eplb,
 )
 
-from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
+from gate import MEGA_GATE_MAX_SPLITS
+from hc import FIXED_HC_ROW_LIMIT, hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
@@ -112,7 +113,11 @@ MARKOV_REQUEST_TILE = (DECODE_BATCH + 63) // 64 * 64
 # Context KV tiles.
 CONTEXT_KV_WIDTH = DSPARK_DRAFT_LAYERS * HEAD_DIM
 CONTEXT_DECODE_ROWS = DECODE_BATCH * C.DECODE_SEQ
-CONTEXT_DECODE_M_TILE = 32 if CONTEXT_DECODE_ROWS <= 32 else 64 if CONTEXT_DECODE_ROWS <= 128 else 128
+# The draft KV projection needs only one 16-row Cube panel for up
+# to four requests. Each active request contributes at most four rows.
+CONTEXT_DECODE_M_TILE = 16 if CONTEXT_DECODE_ROWS <= 16 else (
+    32 if CONTEXT_DECODE_ROWS <= 32 else 64 if CONTEXT_DECODE_ROWS <= 128 else 128
+)
 CONTEXT_DECODE_N_TILE = 64 if CONTEXT_DECODE_ROWS <= 64 else 128
 WINDOW_CONTEXT_SMALL_ROW_TILE = 2
 WINDOW_CONTEXT_ROW_TILE = 4
@@ -126,6 +131,16 @@ QUANT_K_TILE = 1024
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
+DRAFT_FFN_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
+FUSE_DRAFT_FFN = (
+    NATIVE_EPLB_DECODE and N_EXPERTS <= 384 and DRAFT_FFN_ROWS <= MOE_TOKENS <= FIXED_HC_ROW_LIMIT
+    and MOE_TOKENS % 16 == 0 and TOPK == 3
+)
+BALANCED_SLOTS = N_LOCAL_EXPERTS if BALANCED_ROUTING else 0
+_decode_draft_ffn = decode_ffn_kernel(
+    "_decode_draft_ffn", MOE_TOKENS, N_EXPERTS, N_LOCAL_EXPERTS, TOPK, fixed_rows=DRAFT_FFN_ROWS,
+)
+
 PACK_ROUTED_WEIGHTS = _default_packed
 if _shape_options.packed_routed_weights is not None:
     PACK_ROUTED_WEIGHTS = _shape_options.packed_routed_weights and use_packed_decode_weights(MOE_TOKENS, N_LOCAL_EXPERTS, TOPK)
@@ -145,10 +160,10 @@ def _quantize_payload(
     inv_buf: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP], pl.BF16, pl.Mem.Vec],
 ):
     flat = pl.reshape(source, [QUANT_M_TILE * QUANT_K_TILE])
-    quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[QUANT_M_TILE * QUANT_K_TILE // 4])
+    payload_bytes = pl.reinterpret_view(quant_bytes, pl.UINT8)
+    scale_bytes = pl.reinterpret_view(row_pairs, pl.UINT8, shape=[QUANT_M_TILE * QUANT_K_TILE // 32])
     with pl.reg_scope(auto_sync=False):
         mask128 = pl.reg.full_mask(lanes=128)
-        mask8 = pl.reg.full_mask(lanes=8)
         abs_mask = pl.reg.broadcast(32767, lanes=128, dtype=pl.UINT16)
         for j in pl.hardware_loop(128):
             lo = pl.reg.load(flat, offset=j * 256, lanes=128)
@@ -162,27 +177,25 @@ def _quantize_payload(
             maxima = pl.reg.reduce_max(maximum, mask128, group_size=16)
             amax_bf16 = pl.reg.interpret_cast(maxima, dtype=pl.BF16)
             amax = pl.reg.convert(amax_bf16, dtype=pl.FP32)
-            _max = pl.reg.store(maxima_buf, offset=j * 8, value=amax, mask=mask8)
+            _max = pl.reg.store(maxima_buf, offset=j * 8, value=amax)
         pl.reg.mem_bar("VST_VLD")
-        mask32 = pl.reg.full_mask(lanes=32)
-        mask16 = pl.reg.full_mask(lanes=16)
-        exp_offset = pl.reg.broadcast(4229955583, lanes=32, dtype=pl.UINT32)
-        exp_mask = pl.reg.broadcast(2139095040, lanes=32, dtype=pl.UINT32)
-        inverse_base = pl.reg.broadcast(2130706432, lanes=32, dtype=pl.UINT32)
-        for row in pl.hardware_loop(32):
-            maxima_row = pl.reg.load(maxima_buf, offset=row * 32, lanes=32)
-            bounded = pl.reg.maximums(maxima_row, 1e-4, mask32)
+        mask64 = pl.reg.full_mask(lanes=64)
+        exp_offset = pl.reg.broadcast(4229955583, lanes=64, dtype=pl.UINT32)
+        exp_mask = pl.reg.broadcast(2139095040, lanes=64, dtype=pl.UINT32)
+        inverse_base = pl.reg.broadcast(2130706432, lanes=64, dtype=pl.UINT32)
+        for pair in pl.hardware_loop(16):
+            maxima_pair = pl.reg.load(maxima_buf, offset=pair * 64, lanes=64)
+            bounded = pl.reg.maximums(maxima_pair, 1e-4, mask64)
             bounded_bits = pl.reg.interpret_cast(bounded, dtype=pl.UINT32)
             exponent = pl.reg.add(bounded_bits, exp_offset)
             shared = pl.reg.bitwise_and(exponent, exp_mask)
             inverse_bits = pl.reg.sub(inverse_base, shared)
             inverse = pl.reg.interpret_cast(inverse_bits, dtype=pl.FP32)
             inverse_bf16 = pl.reg.convert(inverse, dtype=pl.BF16, rounding="R", saturate=True)
-            _inv = pl.reg.store(inv_buf, offset=row * 32, value=inverse_bf16, mask=mask32)
-            codes = pl.reg.shift_rights(shared, 23, mask32)
+            _inv = pl.reg.store(inv_buf, offset=pair * 64, value=inverse_bf16)
+            codes = pl.reg.shift_rights(shared, 23, mask64)
             packed = pl.reg.convert(codes, dtype=pl.UINT8, saturate=False)
-            packed16 = pl.reg.interpret_cast(packed, dtype=pl.UINT16)
-            _s = pl.reg.store(row_pairs, offset=row * 16, value=packed16, mask=mask16)
+            _s = pl.reg.store(scale_bytes, offset=pair * 64, value=packed)
         pl.reg.mem_bar("VST_VLD")
         for j in pl.hardware_loop(128):
             lo = pl.reg.load(flat, offset=j * 256, lanes=128)
@@ -194,17 +207,15 @@ def _quantize_payload(
             reciprocal = pl.reg.interpret_cast(inv_wide, dtype=pl.BF16)
             qe = pl.reg.mul(even, reciprocal)
             qo = pl.reg.mul(odd, reciprocal)
-            qef = pl.reg.convert(qe, dtype=pl.FP32)
-            qof = pl.reg.convert(qo, dtype=pl.FP32)
-            qe8 = pl.reg.convert(qef, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-            qo8 = pl.reg.convert(qof, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-            qe_bytes = pl.reg.interpret_cast(qe8, dtype=pl.UINT8)
-            qo_bytes = pl.reg.interpret_cast(qo8, dtype=pl.UINT8)
-            qlo, qhi = pl.reg.intlv(qe_bytes, qo_bytes)
-            qlo_words = pl.reg.interpret_cast(qlo, dtype=pl.UINT32)
-            qhi_words = pl.reg.interpret_cast(qhi, dtype=pl.UINT32)
-            _q0 = pl.reg.store(quant_words, offset=j * 64, value=qlo_words)
-            _q1 = pl.reg.store(quant_words, offset=j * 64 + 32, value=qhi_words)
+            qlo, qhi = pl.reg.intlv(qe, qo)
+            lo_f32 = pl.reg.convert(qlo, dtype=pl.FP32)
+            hi_f32 = pl.reg.convert(qhi, dtype=pl.FP32)
+            lo_fp8 = pl.reg.convert(lo_f32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+            hi_fp8 = pl.reg.convert(hi_f32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+            lo_bytes = pl.reg.interpret_cast(lo_fp8, dtype=pl.UINT8)
+            hi_bytes = pl.reg.interpret_cast(hi_fp8, dtype=pl.UINT8)
+            _q0 = pl.reg.store(payload_bytes, offset=j * 256, value=lo_bytes)
+            _q1 = pl.reg.store(payload_bytes, offset=j * 256 + 128, value=hi_bytes)
     payload = pl.reinterpret_view(pl.reshape(quant_bytes, [QUANT_M_TILE, QUANT_K_TILE]), pl.FP8E4M3FN)
     return payload
 
@@ -901,16 +912,10 @@ def dspark_query(
                 layer_padded_indices, layer_window_cache,
                 attention_output, query_tokens,
             )
-            next_pre = moe_pre
-            if layer == DSPARK_DRAFT_LAYERS - 1:
-                next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
-            mega_mhc_moe(
-                attention_output[:query_tokens, :], layer_residual, attn_pre, attn_post, attn_mix,
-                hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer], ffn_norm_weight[weight_layer],
-                moe_residual, next_pre, moe_post, moe_mix,
-                ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
-            )
 
+        next_pre = moe_pre
+        if layer == DSPARK_DRAFT_LAYERS - 1:
+            next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
         layer_gate_weight = gate_weight[weight_layer]
         layer_correction_bias = correction_bias[weight_layer]
         layer_routed_w1 = routed_w1[weight_layer]
@@ -919,23 +924,60 @@ def dspark_query(
         layer_shared_w1 = shared_w1[weight_layer]
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
-        if use_eplb:
-            moe_indices, moe_weights = route_decode_megamoe_eplb(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
-                draft_eplb_l2p, draft_eplb_rc, rank, layer,
-                N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
-            )
+
+        # The draft produces three rows per request. Keep HC and the gate
+        # on the live prefix and let the expert kernel clear the output tail.
+        if (use_eplb and FUSE_DRAFT_FFN and query_tokens == DRAFT_FFN_ROWS
+                and pl.system.available_cluster_count() == 32):
+            hc_size = (query_tokens + 63) // 64 * 64 * 8 * (MIX_HC + 2)
+            gate_size = MOE_TOKENS * MEGA_GATE_MAX_SPLITS * ((N_EXPERTS + 15) // 16 * 16)
+            scratch_size = pl.max(hc_size, gate_size) + 2 * MOE_TOKENS * TOPK
+            scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
+            gate_bias = pl.reshape(layer_correction_bias, [1, N_EXPERTS])
+            offset = pl.cast(weight_layer * N_EXPERTS, pl.INT32)
+            route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
+            live = attention_output[:query_tokens, :]
+            active = pl.cast(query_tokens, pl.INT32)
+            layer_function = hc_ffn_fn[weight_layer]
+            layer_scale = hc_ffn_scale[weight_layer]
+            layer_base = hc_ffn_base[weight_layer]
+            layer_norm = ffn_norm_weight[weight_layer]
+            with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="decode_draft_ffn"):
+                _decode_draft_ffn(
+                    live, layer_residual, attn_pre, attn_post, attn_mix,
+                    layer_function, layer_scale, layer_base, layer_norm, layer_gate_weight, gate_bias, draft_eplb_l2p, draft_eplb_rc,
+                    layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale,
+                    layer_routed_w2, layer_routed_w2_scale, layer_shared_w1, layer_shared_w1_scale,
+                    layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
+                    moe_workspace, moe_residual, next_pre, moe_post, moe_mix, moe_output, scratch,
+                    MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, active,
+                    offset, route_seed, rank, EP_SIZE, BALANCED_SLOTS,
+                )
         else:
-            moe_indices, moe_weights = route_decode_megamoe(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+            if query_tokens > 0:
+                mega_mhc_moe(
+                    attention_output[:query_tokens, :], layer_residual, attn_pre, attn_post, attn_mix,
+                    hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer], ffn_norm_weight[weight_layer],
+                    moe_residual, next_pre, moe_post, moe_mix,
+                    ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+                )
+            if use_eplb:
+                moe_indices, moe_weights = route_decode_megamoe_eplb(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
+                    draft_eplb_l2p, draft_eplb_rc, rank, layer,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
+                )
+            else:
+                moe_indices, moe_weights = route_decode_megamoe(
+                    ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
+                    N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                )
+            megamoe(
+                moe_indices, ffn_input, moe_weights, moe_output,
+                layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
+                layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
+                moe_workspace, query_tokens, prepared_input=True,
             )
-        megamoe(
-            moe_indices, ffn_input, moe_weights, moe_output,
-            layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
-            layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-            moe_workspace, query_tokens, prepared_input=True,
-        )
     if query_tokens > 0:
         hc_post(
             pl.slice(moe_output, [query_tokens, D], [0, 0]),
@@ -1340,6 +1382,43 @@ def golden_context_kv(values):
 
 
 @pl.jit(auto_scope=False)
+def _validate_context_quant(
+    source: pl.Tensor[[QUANT_M_TILE - 1, MAIN_IN], pl.BF16],
+    payload: pl.Out[pl.Tensor[[QUANT_M_TILE, MAIN_IN], pl.FP8E4M3FN]],
+    scales: pl.Out[pl.Tensor[[QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0]],
+):
+    tasks = MAIN_IN // QUANT_K_TILE
+    workers = pl.min(pl.min(tasks, 64), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_quant"):
+        _quantize_context(source, payload, scales, QUANT_M_TILE - 1, tasks, pl.tile.get_block_idx())
+    return payload, scales
+
+
+def _build_context_quant_specs():
+    from golden import TensorSpec
+
+    # Vary adjacent lanes, paired rows and 32-column groups independently.
+    rows = torch.arange(QUANT_M_TILE - 1)[:, None]
+    cols = torch.arange(MAIN_IN)[None, :]
+    exponent = (rows + cols // MX_GROUP) % 9 - 4
+    source = (torch.exp2(exponent.float()) * ((cols % 9 - 4) / 4)).bfloat16()
+    return [
+        TensorSpec("source", list(source.shape), torch.bfloat16, init_value=source),
+        TensorSpec("payload", [QUANT_M_TILE, MAIN_IN], torch.float8_e4m3fn),
+        TensorSpec("scales", [QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], torch.float8_e8m0fnu, init_value=1),
+    ]
+
+
+def _golden_context_quant(values):
+    from quant import pack_mx_a_scale, quantize_mxfp8_upward_reference
+
+    source = torch.nn.functional.pad(values["source"], (0, 0, 0, 1))
+    payload, codes = quantize_mxfp8_upward_reference(source)
+    values["payload"].copy_(payload)
+    values["scales"].view(torch.uint8).copy_(pack_mx_a_scale(codes).reshape_as(values["scales"]))
+
+
+@pl.jit(auto_scope=False)
 def _validate_draft_metadata(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -1495,6 +1574,19 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     if args.runtime_dir is None:
+        quant_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_context_quant,
+            specs=_build_context_quant_specs(),
+            golden_fn=_golden_context_quant,
+            config=dict(backend_type=args.platform, execution_mode=False, device_id=devices[0]),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        if not quant_result.passed:
+            raise SystemExit(quant_result.error or 1)
+
         metadata_result = run(
             a5_default_runtime="host_build_graph",
             fn=_validate_draft_metadata,
