@@ -123,7 +123,7 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
         tail_mask: pl.Tensor[[page + 1, page], pl.FP32],
         o: pl.Out[pl.Tensor[[B_DYN, Q_WIDTH], pl.BF16]],
     ):
-        """`seq_lens[i]` must be at least 1 and at most `max_pages * page`."""
+        """`seq_lens[i]` can be zero for padding and must be at most `max_pages * page`."""
         q.bind_dynamic(0, B_DYN)
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
@@ -188,7 +188,7 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
                     m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
 
-                ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
+                ctx = pl.row_expand_mul(acc_end, pl.recip(pl.maximum(l_end, 1.0), high_precision=True))
                 o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
                     pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
         return o
@@ -220,7 +220,7 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
         tail_mask: pl.Tensor[[page + 1, page], pl.FP32],
         o: pl.Out[pl.Tensor[[B_DYN, Q_WIDTH], pl.BF16]],
     ):
-        """`seq_lens[i]` must be at least 1 and at most `max_pages * page`."""
+        """`seq_lens[i]` can be zero for padding and must be at most `max_pages * page`."""
         q.bind_dynamic(0, B_DYN)
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
@@ -324,7 +324,7 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
                     m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
 
                 qr0 = i * HQ + j * GROUP
-                ctx = pl.row_expand_mul(acc_end, pl.recip(l_end, high_precision=True))
+                ctx = pl.row_expand_mul(acc_end, pl.recip(pl.maximum(l_end, 1.0), high_precision=True))
                 o_rows[qr0 : qr0 + GROUP, 0:D] = pl.cast(
                     pl.slice(ctx, [GROUP, D], [0, 0]), target_type=pl.BF16, mode="rint")
         return o

@@ -62,6 +62,74 @@ contributes spans aligned to 256 tokens. Decode batches are padded to a multiple
 of 16, at most 128 rows. These are implementation limits; the complete serving
 path has been validated at a 2048-token extent with two concurrent requests.
 
+## Optional MTP-1 drafting
+
+### pypto-serving integration
+
+The `preview/qwen3.8-27b` branch of `pypto-serving` serves the W8A8 target
+with ordinary autoregressive decoding. Enabling MTP requires a serving-side
+integration. The preview rejects both `--speculative-config` and
+`--num-speculative-tokens` for Qwen3.8-27B.
+
+1. Use a W8A8 checkpoint with the MTP weights and a `pypto-lib` checkout with
+   the MTP entries below. Set `PYPTO_LIB_ROOT=/path/to/pypto-lib` when launching
+   `pypto-serving` to select that checkout in place of its bundled submodule.
+2. Add an opt-in to the Qwen3.8 serving configuration and use
+   `QWEN3_8_27B_SERVING_CONTRACT.mtp_draft_tokens` to limit it to one draft
+   token per request per step. When enabled, load the MTP weights and have the
+   runner manage separate MTP K/V pools with a block table for each request.
+3. Wire target prefill to seed the MTP cache, then call the MTP decode entry
+   to propose one token. Verify that token with the target model and advance
+   the target attention cache, GDN state, and MTP cache only through the
+   committed sequence. Use the row and position rules below when passing
+   hidden states and next-token embeddings.
+4. Compare greedy serving output with MTP enabled and disabled using the same
+   prompts. Cover accepted and rejected drafts and prompts that span multiple
+   prefill chunks. Use the standalone simulator commands below to validate the
+   two MTP kernel entries independently of serving.
+
+### Kernel inputs and cache handoff
+
+The W8A8 checkpoint includes one full-attention MTP layer. Load it with
+`weights.load_mtp_weights(checkpoint_dir)` and reuse the target embedding table and
+LM head. The existing text weight loader can also be used independently of MTP.
+
+| Entry | Work |
+| --- | --- |
+| [prefill_mtp.py](../../../models/qwen3_8_27b/prefill_mtp.py) · `build_l3_kernel(t, kv_rows=...)` | Project historical rows and scatter their K/V into the MTP cache. |
+| [decode_mtp.py](../../../models/qwen3_8_27b/decode_mtp.py) · `build_l3_kernel(batch, max_pages=..., kv_rows=...)` | Append one position per request and return FP32 draft logits using the full MTP layer and shared LM head. |
+
+Each row pairs the target's normalized BF16 hidden state at position `i` with
+the BF16 embedding of the token at `i + 1`. Use
+`rms_lm_head.build_hidden_l3_kernel(rows)` with the target forward's final
+residual, MLP delta, and target final norm weight to get those hidden states.
+Use the rotary rows for the embedded tokens.
+
+For a prompt with `L` tokens, send the first `L - 1` pairs through the cache-only
+prefill entry. With a one-token prompt, proceed directly to the draft step.
+Cache rows use zero-based indices for the MTP pairs. Across chunks,
+retain the preceding target hidden row until its next-token embedding is
+available. Pad the packed prefill extent to a multiple of 16 and set each
+padding slot to `-1`. Each live slot names a distinct physical row in the
+`[kv_rows, 1024]` BF16 key and value pools. Query projection, attention,
+output projection, MLP, final normalization, and the LM head run only on the
+terminal row in the draft step.
+
+For the first draft, supply the last target hidden row and the embedding of the
+first token selected from the target logits. The MTP cache has its own block
+table and paged buffers. Decode counts the row being appended in `seq_lens`.
+Pad tensor extents to multiples of 16 and set `seq_lens = 0` for inactive lanes.
+Logits are meaningful for active lanes in the logical batch. Serving owns token
+selection, target verification, and the committed cache length. An appended pair
+contains a target-selected token and its preceding target hidden state. The
+MTP-proposed token becomes a cache input once it has been selected by the target.
+When verification commits more than one new pair, the cache-only entry can
+fill the intermediate pairs before the next draft step.
+
+The standalone validation entries for the MTP kernels are
+`python models/qwen3_8_27b/prefill_mtp.py -p a2a3 --sim` and
+`python models/qwen3_8_27b/decode_mtp.py -p a2a3 --sim`.
+
 ## The operators
 
 The layer's core is the chunked delta rule, split the way the reference
