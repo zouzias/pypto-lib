@@ -17,7 +17,7 @@ their kernel ABI from this table instead of rediscovering checkpoint names.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 try:
     from .config import (
@@ -192,6 +192,22 @@ def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B) -> tuple[
         )
     )
     return tuple(specs)
+
+
+def mtp_weight_specs() -> tuple[WeightSpec, ...]:
+    """Checkpoint tensors for the single MTP full-attention layer and its projection."""
+    config = QWEN3_8_27B
+    full_layer = config.layer_types.index(FULL_ATTENTION)
+    prefix = f"model.language_model.layers.{full_layer}."
+    layer = layer_weight_specs(full_layer, config)
+    c = config.hidden_size
+    return (
+        _plain("mtp.pre_fc_norm_hidden.weight", (c,)),
+        _plain("mtp.pre_fc_norm_embedding.weight", (c,)),
+        _plain("mtp.fc.weight", (c, 2 * c)),
+        *(replace(spec, name="mtp.layers.0." + spec.name.removeprefix(prefix)) for spec in layer),
+        _plain("mtp.norm.weight", (c,)),
+    )
 
 
 def text_weight_specs(config: Qwen38Config = QWEN3_8_27B) -> tuple[WeightSpec, ...]:

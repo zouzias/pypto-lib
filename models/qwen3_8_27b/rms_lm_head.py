@@ -45,39 +45,21 @@ INIT_ROW_BAND = 16384
 HIDDEN_INV = 1.0 / HIDDEN
 
 
-def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
-                 lm_k_tile: int = LM_K_TILE, vocab_tile: int = VOCAB_TILE,
-                 lm_cores: int = LM_CORES, inline: bool = False):
-    """The norm and head at given tiles, over a padded row extent and a valid row count.
-
-    **The row extent is padded; `valid_rows` says how many of them are real.** Without that
-    split the ordinary case could not call this kernel at all: one sequence is one row, and
-    every loop here steps a whole `row_tile` of 16, so a one-row tensor gave `pl.range` zero
-    iterations and returned with `logits` untouched -- no error, no output.
-
-    So the inputs and `logits` carry a row extent that is a multiple of `row_tile`, the
-    loops cover all of it, and only the store is trimmed, with `pl.tensor.set_validshape`.
-    The padded rows are normed and projected and then not written, which costs at most one
-    tile of arithmetic and keeps every read inside the tensor. `qwen3_14b/rms_lm_head.py`
-    carries the same idiom.
-    """
+def build_final_norm_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE, inline: bool = False):
+    """Apply the final RMSNorm to the sum of residual and delta."""
 
     @(pl.jit.inline if inline else pl.jit)
-    def _qwen3_rms_lm_head(
+    def qwen3_final_norm(
         residual: pl.Tensor[[ROWS_DYN, HIDDEN], pl.FP32],
         delta: pl.Tensor[[ROWS_DYN, HIDDEN], pl.BF16],
         norm_w: pl.Tensor[[HIDDEN], pl.BF16],
-        lm_w: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-        logits: pl.Out[pl.Tensor[[ROWS_DYN, VOCAB], pl.FP32]],
-        valid_rows: pl.Scalar[pl.INDEX],
+        normed: pl.Out[pl.Tensor[[ROWS_DYN, HIDDEN], pl.BF16]],
     ):
-        """The row extent must be a multiple of row_tile; `valid_rows` may be anything."""
         residual.bind_dynamic(0, ROWS_DYN)
         delta.bind_dynamic(0, ROWS_DYN)
-        logits.bind_dynamic(0, ROWS_DYN)
+        normed.bind_dynamic(0, ROWS_DYN)
         row_dim = pl.tensor.dim(residual, 0)
         w_row = pl.reshape(norm_w[:], [1, HIDDEN])
-        normed = pl.create_tensor([row_dim, HIDDEN], dtype=pl.BF16)
         for r0 in pl.parallel(0, row_dim, row_tile):
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="final_rmsnorm"):
                 partial_sq = pl.full([1, row_tile], dtype=pl.FP32, value=0.0)
@@ -98,8 +80,67 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
                     gamma = pl.add(w_tile, 1.0)
                     scaled = pl.row_expand_mul(norm_x, inv_rms)
                     weighted = pl.col_expand_mul(scaled, gamma)
-                    normed[r0 : r0 + row_tile, k0 : k0 + rms_k_tile] = pl.cast(
-                        weighted, target_type=pl.BF16, mode="rint")
+                    output = pl.cast(weighted, target_type=pl.BF16, mode="rint")
+                    normed[r0 : r0 + row_tile, k0 : k0 + rms_k_tile] = output
+
+        return normed
+
+    return qwen3_final_norm
+
+
+def build_hidden_l3_kernel(rows: int):
+    """Expose the target's normalized hidden rows for MTP and the vocabulary head."""
+    if rows < ROW_TILE or rows % ROW_TILE:
+        raise ValueError(f"target hidden extent must be a positive multiple of {ROW_TILE}")
+    kernel = build_final_norm_kernel()
+
+    @pl.jit.host
+    def l3_final_norm(
+        residual: pl.Tensor[[rows, HIDDEN], pl.FP32],
+        delta: pl.Tensor[[rows, HIDDEN], pl.BF16],
+        norm_w: pl.Tensor[[HIDDEN], pl.BF16],
+        normed: pl.Out[pl.Tensor[[rows, HIDDEN], pl.BF16]],
+    ):
+        return kernel(residual, delta, norm_w, normed)
+
+    return l3_final_norm
+
+
+def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
+                 lm_k_tile: int = LM_K_TILE, vocab_tile: int = VOCAB_TILE,
+                 lm_cores: int = LM_CORES, inline: bool = False):
+    """The norm and head at given tiles, over a padded row extent and a valid row count.
+
+    **The row extent is padded; `valid_rows` says how many of them are real.** Without that
+    split the ordinary case could not call this kernel at all: one sequence is one row, and
+    every loop here steps a whole `row_tile` of 16, so a one-row tensor gave `pl.range` zero
+    iterations and returned with `logits` untouched -- no error, no output.
+
+    So the inputs and `logits` carry a row extent that is a multiple of `row_tile`, the
+    loops cover all of it, and only the store is trimmed, with `pl.tensor.set_validshape`.
+    The padded rows are normed and projected and then not written, which costs at most one
+    tile of arithmetic and keeps every read inside the tensor. `qwen3_14b/rms_lm_head.py`
+    carries the same idiom.
+    """
+
+    normalize = build_final_norm_kernel(row_tile=row_tile, rms_k_tile=rms_k_tile, inline=True)
+
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_rms_lm_head(
+        residual: pl.Tensor[[ROWS_DYN, HIDDEN], pl.FP32],
+        delta: pl.Tensor[[ROWS_DYN, HIDDEN], pl.BF16],
+        norm_w: pl.Tensor[[HIDDEN], pl.BF16],
+        lm_w: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
+        logits: pl.Out[pl.Tensor[[ROWS_DYN, VOCAB], pl.FP32]],
+        valid_rows: pl.Scalar[pl.INDEX],
+    ):
+        """The row extent must be a multiple of row_tile; `valid_rows` may be anything."""
+        residual.bind_dynamic(0, ROWS_DYN)
+        delta.bind_dynamic(0, ROWS_DYN)
+        logits.bind_dynamic(0, ROWS_DYN)
+        row_dim = pl.tensor.dim(residual, 0)
+        normed = pl.create_tensor([row_dim, HIDDEN], dtype=pl.BF16)
+        normalize(residual, delta, norm_w, normed)
 
         # One grid-stride over the vocab tiles: each block owns a disjoint set of
         # columns, so there is no split-K and no atomic store.

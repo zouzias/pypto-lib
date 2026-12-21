@@ -71,7 +71,7 @@ def build_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
         v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
     ):
-        """`seq_lens[i]` counts the token being written; it must be at least 1."""
+        """`seq_lens[i]` counts the token being written. Zero skips the row."""
         k.bind_dynamic(0, B_DYN)
         v.bind_dynamic(0, B_DYN)
         block_table.bind_dynamic(0, B_DYN)
@@ -85,12 +85,14 @@ def build_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
                            name_hint="decode_kv_append"):
             workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for i in pl.range(blk, b_dim, workers):
-                pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
-                p = pos // page
-                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-                row = phys * page + (pos - p * page)
-                k_pages[row : row + 1, :] = k[i : i + 1, :]
-                v_pages[row : row + 1, :] = v[i : i + 1, :]
+                length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
+                if length > 0:
+                    pos = length - 1
+                    p = pos // page
+                    phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                    row = phys * page + (pos - p * page)
+                    k_pages[row : row + 1, :] = k[i : i + 1, :]
+                    v_pages[row : row + 1, :] = v[i : i + 1, :]
         return k_pages, v_pages
 
     return _gdn_decode_kv_append
@@ -115,7 +117,7 @@ def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
         k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
         v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
     ):
-        """`seq_lens[i]` counts the token being written; it must be at least 1."""
+        """`seq_lens[i]` counts the token being written. Zero skips the row."""
         k.bind_dynamic(0, B_DYN)
         qkv.bind_dynamic(0, B_DYN)
         block_table.bind_dynamic(0, B_DYN)
@@ -130,12 +132,14 @@ def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
                            allow_early_resolve=EARLY_RESOLVE):
             workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for i in pl.range(blk, b_dim, workers):
-                pos = pl.cast(pl.read(seq_lens, [i]), pl.INDEX) - 1
-                p = pos // page
-                phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
-                row = phys * page + (pos - p * page)
-                k_pages[row : row + 1, :] = k[i : i + 1, :]
-                v_pages[row : row + 1, :] = qkv[i : i + 1, QKV_V_BASE : QKV_V_BASE + KV_WIDTH]
+                length = pl.cast(pl.read(seq_lens, [i]), pl.INDEX)
+                if length > 0:
+                    pos = length - 1
+                    p = pos // page
+                    phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
+                    row = phys * page + (pos - p * page)
+                    k_pages[row : row + 1, :] = k[i : i + 1, :]
+                    v_pages[row : row + 1, :] = qkv[i : i + 1, QKV_V_BASE : QKV_V_BASE + KV_WIDTH]
         return k_pages, v_pages
 
     return _gdn_decode_kv_append_fused

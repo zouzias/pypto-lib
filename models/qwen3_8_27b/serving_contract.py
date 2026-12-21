@@ -11,10 +11,10 @@
 from dataclasses import dataclass
 
 try:    # imported as `models.qwen3_8_27b.serving_contract`, by the contract test
-    from .config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
+    from .config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH, MTP_DRAFT_TOKENS,
                          MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
 except ImportError:     # imported with the model directory on `sys.path`, by the kernels
-    from config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
+    from config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH, MTP_DRAFT_TOKENS,
                         MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
 
 
@@ -31,6 +31,7 @@ class Qwen38ServingContract:
     kv_page_tokens: int
     requires_homogeneous_prefill_decode: bool
     preserve_prefill_chunks: bool
+    mtp_draft_tokens: int = MTP_DRAFT_TOKENS
 
     def validate_prefill_tokens(self, num_tokens: int) -> None:
         """Require a full fused extent; recurrent state must not consume padding."""

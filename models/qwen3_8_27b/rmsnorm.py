@@ -77,27 +77,31 @@ def build_kernel(tok_tile: int = TOK_TILE, k_tile: int = K_TILE, inline: bool = 
         y.bind_dynamic(0, T_DYN)
         t_dim = pl.tensor.dim(x, 0)
         w_row = pl.reshape(norm_w[:], [1, HIDDEN])
-        for blk in pl.spmd(t_dim // tok_tile, name_hint="rmsnorm"):
-            t0 = blk * tok_tile
-            # the sum of squares per token, as a [1, tok_tile] row of partials
-            partial_sq = pl.full([1, tok_tile], dtype=pl.FP32, value=0.0)
-            for k0 in pl.range(0, HIDDEN, k_tile):
-                sq_x = pl.cast(x[t0 : t0 + tok_tile, k0 : k0 + k_tile], target_type=pl.FP32)
-                sq_prod = pl.mul(sq_x, sq_x)
-                sq_row = pl.reshape(pl.row_sum(sq_prod), [1, tok_tile])
-                partial_sq = pl.add(partial_sq, sq_row)
-            mean_sq = pl.mul(partial_sq, HIDDEN_INV)
-            variance = pl.reshape(mean_sq, [tok_tile, 1])
-            inv_rms = pl.rsqrt(pl.add(variance, EPS), high_precision=True)
+        tiles = t_dim // tok_tile
+        blocks = pl.min(tiles, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="rmsnorm"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for tile in pl.range(blk, tiles, workers):
+                t0 = tile * tok_tile
+                # the sum of squares per token, as a [1, tok_tile] row of partials
+                partial_sq = pl.full([1, tok_tile], dtype=pl.FP32, value=0.0)
+                for k0 in pl.range(0, HIDDEN, k_tile):
+                    sq_x = pl.cast(x[t0 : t0 + tok_tile, k0 : k0 + k_tile], target_type=pl.FP32)
+                    sq_prod = pl.mul(sq_x, sq_x)
+                    sq_row = pl.reshape(pl.row_sum(sq_prod), [1, tok_tile])
+                    partial_sq = pl.add(partial_sq, sq_row)
+                mean_sq = pl.mul(partial_sq, HIDDEN_INV)
+                variance = pl.reshape(mean_sq, [tok_tile, 1])
+                inv_rms = pl.rsqrt(pl.add(variance, EPS), high_precision=True)
 
-            # both multiplies in fp32, narrowed once at the end
-            for k0 in pl.range(0, HIDDEN, k_tile):
-                norm_x = pl.cast(x[t0 : t0 + tok_tile, k0 : k0 + k_tile], target_type=pl.FP32)
-                w_tile = pl.cast(w_row[:, k0 : k0 + k_tile], target_type=pl.FP32)
-                gamma = pl.add(w_tile, 1.0)
-                scaled = pl.row_expand_mul(norm_x, inv_rms)
-                normed = pl.col_expand_mul(scaled, gamma)
-                y[t0 : t0 + tok_tile, k0 : k0 + k_tile] = pl.cast(normed, target_type=pl.BF16, mode="rint")
+                # both multiplies in fp32, narrowed once at the end
+                for k0 in pl.range(0, HIDDEN, k_tile):
+                    norm_x = pl.cast(x[t0 : t0 + tok_tile, k0 : k0 + k_tile], target_type=pl.FP32)
+                    w_tile = pl.cast(w_row[:, k0 : k0 + k_tile], target_type=pl.FP32)
+                    gamma = pl.add(w_tile, 1.0)
+                    scaled = pl.row_expand_mul(norm_x, inv_rms)
+                    normed = pl.col_expand_mul(scaled, gamma)
+                    y[t0 : t0 + tok_tile, k0 : k0 + k_tile] = pl.cast(normed, target_type=pl.BF16, mode="rint")
         return y
 
     return _qwen3_rmsnorm
