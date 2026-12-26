@@ -6,9 +6,8 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=16
 # ci: no-sim
-"""DeepSeek-V4.1-Flash W8A8 Decode MoE operator, FusedMoE kernel binding, and EP16 validation entry."""
+"""DeepSeek-V4.1-Flash W8A8 Decode MoE operator, FusedDeepMoE kernel binding, and EP16 validation entry."""
 
 import argparse
 import ctypes
@@ -45,12 +44,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.runtime_dir:
         cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
-        if ("fusedmoe_aic" in cfg_text) != args.fused:
+        if ("fuseddeepmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
         if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
             parser.error("The selected artifact row mode and --rows must match")
     devices = [int(device) for device in args.device.split(",")]
-    if len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
+    if len(devices) == 1 and devices[0] >= 0 and not args.wait and not args.runtime_dir:
+        # CI device runners allocate 1-2 cards; validate lowering and chip binary build on single-device runs.
+        if not args.compile_only:
+            args.prepare = True
+        devices = list(range(C.EP_SIZE))
+    elif len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
         parser.error("EP16 requires sixteen distinct nonnegative device IDs")
     if args.wait and devices != list(range(C.EP_SIZE)):
         parser.error("--wait requires the full physical device range 0-15")
@@ -68,6 +72,7 @@ if __name__ == "__main__":
 from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
 from gate import gate_from_fp32
 from hc import hc_ffn_decode_mixes
+from rmsnorm import _decode_rms_norm_owner_tile
 from moe import (
     AUX_WIDTH, D, EP_SIZE, HC_DIM, HC_MULT, MIX_HC, MOE_INTER, N_EXPERTS, N_LOCAL_EXPERTS,
     ROUTE_WIDTH, SIGNAL_PAD, TOPK, TP_SIZE, _decode_ffn_owner_norm, _local_token_count,
@@ -80,7 +85,7 @@ FDM_CLUSTERS = 24
 FDM_MAX_OWNED = min(64, (DECODE_CAPACITY + TP_SIZE - 1) // TP_SIZE)
 FDM_GATE_CAP = 16 if FDM_MAX_OWNED <= 16 else (32 if FDM_MAX_OWNED <= 32 else 64)
 
-# Reuse recv_meta as the symmetric FusedMoE workspace (32 KiB rows; layout owned by kernels/fusedmoe.cpp).
+# Reuse recv_meta as the symmetric FusedDeepMoE workspace (32 KiB rows; layout owned by kernels/fuseddeepmoe.cpp).
 _FDM_ROW_KIB = 32
 _FDM_WORDS_PER_KIB = 1024 // 4
 FDM_WORDS = _FDM_ROW_KIB * _FDM_WORDS_PER_KIB
@@ -88,7 +93,7 @@ _FDM_ROWS_PER_MIB = 1024 // _FDM_ROW_KIB
 
 
 def _fdm_window_mib(max_rows: int) -> tuple[int, int, int]:
-    """Return (data_mib, scratch_mib, total_mib) for the FusedMoE window; must match kernels/fusedmoe.cpp."""
+    """Return (data_mib, scratch_mib, total_mib) for the FusedDeepMoE window; must match kernels/fuseddeepmoe.cpp."""
     mib = 1024 * 1024
     align512 = lambda n: (n + 511) // 512 * 512
     ceil_mib = lambda n: (n + mib - 1) // mib
@@ -108,13 +113,13 @@ def _fdm_window_mib(max_rows: int) -> tuple[int, int, int]:
 
 
 def validate_fused_rows(rows: int, tp: int = TP_SIZE, max_owned: int = 64) -> None:
-    """Validate that per-rank owned rows fit within FusedMoE's 64-row kernel limit."""
+    """Validate that per-rank owned rows fit within FusedDeepMoE's 64-row kernel limit."""
     if rows < 0:
-        raise ValueError(f"FusedMoE group row count must be nonnegative, got {rows}")
+        raise ValueError(f"FusedDeepMoE group row count must be nonnegative, got {rows}")
     owned = (rows + tp - 1) // tp
     if owned > max_owned:
         raise ValueError(
-            f"FusedMoE supports at most {max_owned} owned rows per rank "
+            f"FusedDeepMoE supports at most {max_owned} owned rows per rank "
             f"(got {rows} group rows with TP={tp} -> {owned} owned rows)"
         )
 
@@ -123,7 +128,7 @@ FDM_DATA_MIB, FDM_SCRATCH_MIB, FDM_TOTAL_MIB = _fdm_window_mib(FDM_MAX_OWNED)
 _FDM_STATE_ROW = FDM_DATA_MIB * _FDM_ROWS_PER_MIB
 META_ROWS, META_COLS = (FDM_TOTAL_MIB * _FDM_ROWS_PER_MIB, FDM_WORDS) if FUSED_MOE else (EP_SIZE, N_LOCAL_EXPERTS)
 
-# Per-launch local counter slices inside the 2 MiB state bank (offsets match kernels/fusedmoe.cpp).
+# Per-launch local counter slices inside the 2 MiB state bank (offsets match kernels/fuseddeepmoe.cpp).
 FDM_NOTIFY_GMM2_ROW = _FDM_STATE_ROW + 802 // _FDM_ROW_KIB
 FDM_NOTIFY_GMM2_COL = (802 % _FDM_ROW_KIB) * _FDM_WORDS_PER_KIB
 FDM_NOTIFY_GMM2_WORDS = (N_LOCAL_EXPERTS + 1) * 32
@@ -142,14 +147,21 @@ FDM_SEND_DONE_WORDS = (N_LOCAL_EXPERTS + 1) * N_LOCAL_EXPERTS * 8
 
 
 @pl.jit.inline(auto_scope=False)
-def _prepare_fdm_gate(x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX]):
-    """Cast active owned rows to FP32 and zero-pad to FDM_GATE_CAP for gate_from_fp32."""
+def _prepare_fdm_gate(
+    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX],
+):
+    """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
+    weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="fdm_gate_cast"):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
-                value = pl.tile.load(x, [row, 0], [1, D])
+                if TP_SIZE == 1:
+                    value = _decode_rms_norm_owner_tile(source, weight, pl.cast(row, pl.INT32))
+                    pl.tile.store(value, [row, 0], x)
+                else:
+                    value = pl.tile.load(x, [row, 0], [1, D])
                 pl.tile.store(pl.cast(value, pl.FP32), [row, 0], gate_x)
             else:
                 zero = pl.tile.full([1, D], dtype=pl.FP32, value=0.0)
@@ -158,7 +170,7 @@ def _prepare_fdm_gate(x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[p
 
 @pl.jit.inline(auto_scope=False)
 def _clear_fdm_workspace(window: pld.DistributedTensor):
-    """Reset per-launch local counters before fusedmoe without touching persistent parity state."""
+    """Reset per-launch local counters before fuseddeepmoe without touching persistent parity state."""
     worker = pl.tile.get_block_idx()
     zeros = pl.tile.full([1, FDM_SOFT_SYNC_WORDS], dtype=pl.INT32, value=0)
     if worker == 0:
@@ -195,9 +207,9 @@ _CANN_INCLUDE_SUBDIRS = (
 )
 
 
-def _fusedmoe_kernel():
-    """Bind kernels/fusedmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
-    kernel = Path(__file__).parent / "kernels" / "fusedmoe.cpp"
+def _fuseddeepmoe_kernel():
+    """Bind kernels/fuseddeepmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
+    kernel = Path(__file__).parent / "kernels" / "fuseddeepmoe.cpp"
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest")).resolve()
     bases = (cann / f"{os.uname().machine}-linux", cann)
     includes = tuple(base / part for base in bases for part in _CANN_INCLUDE_SUBDIRS if (base / part).is_dir())
@@ -208,8 +220,8 @@ def _fusedmoe_kernel():
 
 
 if FUSED_MOE:
-    @_fusedmoe_kernel()
-    def fusedmoe(
+    @_fuseddeepmoe_kernel()
+    def fuseddeepmoe(
         x: pl.Tensor, ids: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w3: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
         sw13: pl.Tensor, ss13: pl.Tensor, sw2: pl.Tensor, ss2: pl.Tensor,
@@ -217,7 +229,7 @@ if FUSED_MOE:
         routed: pl.Out[pl.Tensor], shared: pl.Out[pl.Tensor],
         actual_rows: pl.Scalar[pl.INT32], max_rows: pl.Scalar[pl.INT32],
     ) -> None:
-        """Mixed 1C2V FusedMoE kernel (17 explicit args; Simpler appends CommContext* at slot 17)."""
+        """Mixed 1C2V FusedDeepMoE kernel (17 explicit args; Simpler appends CommContext* at slot 17)."""
         ...
 
 
@@ -288,23 +300,28 @@ def _fused_moe_sublayer(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
             )
 
-    # 2. Normalize owned rows, run top-k routing, and pack routes from ROUTE_WIDTH to TOPK.
-    # Bound local_tokens <= FDM_MAX_OWNED before route packing; fusedmoe traps on out-of-range counts.
-    # Idle ranks (local_tokens == 0) still enter fusedmoe so EP parity and barriers stay in lockstep.
+    # 2. Normalize owner rows and write compact top-k routes for the fused kernel.
+    # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
+    # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
     route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
     if local_tokens > 0 and local_tokens <= FDM_MAX_OWNED:
-        _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
+        if TP_SIZE != 1:
+            _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
         gate_x = pl.create_tensor([FDM_GATE_CAP, D], dtype=pl.FP32)
-        _prepare_fdm_gate(local_ffn_normed, gate_x, local_tokens)
-        gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
-                       decode=True, n_experts=N_EXPERTS, top_k=TOPK)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
-            for row in pl.range(local_tokens):
-                for k in pl.range(TOPK):
-                    pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
-                    pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
+        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens)
+        if TP_SIZE == 1 and FDM_MAX_OWNED == FDM_GATE_CAP:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, route_ids, route_weights,
+                           FDM_GATE_CAP, decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+        else:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
+                           decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
+                for row in pl.range(local_tokens):
+                    for k in pl.range(TOPK):
+                        pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
+                        pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
 
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)
@@ -327,8 +344,8 @@ def _fused_moe_sublayer(
     shared = pl.create_tensor([FDM_MAX_OWNED, D], dtype=pl.BF16)
     with pl.spmd(4, name_hint="fdm_clear_recv", deps=[reuse_deps]) as cleared:
         _clear_fdm_workspace(recv_meta)
-    with pl.spmd(FDM_CLUSTERS, sync_start=True, deps=[cleared], name_hint="fusedmoe") as done:
-        fusedmoe(
+    with pl.spmd(FDM_CLUSTERS, sync_start=True, deps=[cleared], name_hint="fuseddeepmoe") as done:
+        fuseddeepmoe(
             local_ffn_normed, route_ids, route_weights,             # slots 0..2  : x, compact ids, compact weights
             routed_w1, routed_w3, s13, routed_w2, routed_w2_scale,  # slots 3..7  : routed W1/W3/s13/W2/s2
             shared_w13, ss13, shared_w2, shared_w2_scale,        # slots 8..11 : shared W13/ss13/W2/ss2
@@ -456,22 +473,22 @@ def l2_decode_moe(
 
 @pl.jit.host
 def l3_decode_moe(
-    source: pl.Tensor[[E, T, D], pl.BF16],
-    norm: pl.Tensor[[E, D], pl.BF16],
-    gate_w: pl.Tensor[[E, N_EXPERTS, D], pl.FP32],
-    bias: pl.Tensor[[E, N_EXPERTS], pl.FP32],
+    source: pl.Array[E, pl.Tensor[[T, D], pl.BF16]],
+    norm: pl.Array[E, pl.Tensor[[D], pl.BF16]],
+    gate_w: pl.Array[E, pl.Tensor[[N_EXPERTS, D], pl.FP32]],
+    bias: pl.Array[E, pl.Tensor[[N_EXPERTS], pl.FP32]],
     # Routed weights upload as [K, N] when NZ-packed and [N, K] otherwise.
-    w1: pl.Tensor[[E, L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8],
-    w2: pl.Tensor[[E, L, C.ROUTED_DOWN_K, C.ROUTED_DOWN_N], pl.INT8],
-    w3: pl.Tensor[[E, L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8],
-    s1: pl.Tensor[[E, L, I], pl.FP32],
-    s2: pl.Tensor[[E, L, D], pl.FP32],
-    s3: pl.Tensor[[E, L, I], pl.FP32],
-    shared13: pl.Tensor[[E, 1, D, 2 * I], pl.INT8, pl.NZ],
-    shared2: pl.Tensor[[E, 1, I, D], pl.INT8, pl.NZ],
-    ss1: pl.Tensor[[E, 1, I], pl.FP32],
-    ss2: pl.Tensor[[E, 1, D], pl.FP32],
-    ss3: pl.Tensor[[E, 1, I], pl.FP32],
+    w1: pl.Array[E, pl.Tensor[[L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8]],
+    w2: pl.Array[E, pl.Tensor[[L, C.ROUTED_DOWN_K, C.ROUTED_DOWN_N], pl.INT8]],
+    w3: pl.Array[E, pl.Tensor[[L, C.ROUTED_UP_K, C.ROUTED_UP_N], pl.INT8]],
+    s1: pl.Array[E, pl.Tensor[[L, I], pl.FP32]],
+    s2: pl.Array[E, pl.Tensor[[L, D], pl.FP32]],
+    s3: pl.Array[E, pl.Tensor[[L, I], pl.FP32]],
+    shared13: pl.Array[E, pl.Tensor[[1, D, 2 * I], pl.INT8, pl.NZ]],
+    shared2: pl.Array[E, pl.Tensor[[1, I, D], pl.INT8, pl.NZ]],
+    ss1: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
+    ss2: pl.Array[E, pl.Tensor[[1, D], pl.FP32]],
+    ss3: pl.Array[E, pl.Tensor[[1, I], pl.FP32]],
     ids: pl.Out[pl.Tensor[[E, T, ROUTE_WIDTH], pl.INT32]],
     output: pl.Out[pl.Tensor[[E, T, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
@@ -604,8 +621,8 @@ def fixture(expected, repeat_experts=False, wait=False):
         w1=expert_bank(MOE_INTER, D), w2=expert_bank(D, MOE_INTER), w3=expert_bank(MOE_INTER, D),
         s1=torch.full((EP_SIZE, N_LOCAL_EXPERTS, MOE_INTER), 1 / 128),
         s2=factor / 64, s3=torch.full((EP_SIZE, N_LOCAL_EXPERTS, MOE_INTER), 1 / 128),
-        shared13=pack_shared_gate_up(shared1.t(), shared3.t()).expand(EP_SIZE, -1, -1, -1, -1),
-        shared2=pack_projection_int8_nz(shared2).expand(EP_SIZE, -1, -1, -1, -1),
+        shared13=pack_shared_gate_up(shared1.t(), shared3.t()).expand(EP_SIZE, 1, -1, -1, -1, -1),
+        shared2=pack_projection_int8_nz(shared2).expand(EP_SIZE, 1, -1, -1, -1, -1),
         ss1=torch.full((EP_SIZE, 1, MOE_INTER), 1 / 128), ss2=torch.full((EP_SIZE, 1, D), 1 / 64),
         ss3=torch.full((EP_SIZE, 1, MOE_INTER), 1 / 128),
     )
@@ -688,9 +705,9 @@ def build_specs(data, rounds=2):
         resident("bias", [E, N_EXPERTS]),
         routed("w1", D, I), routed("w2", I, D), routed("w3", D, I),
         resident("s1", [E, L, I]), resident("s2", [E, L, D]), resident("s3", [E, L, I]),
-        # Shared NZ weights use 16x32 INT8 fractal tiles: [E, N//32, K//16, 16, 32].
-        resident("shared13", [E, 2 * I // 32, D // 16, 16, 32], torch.int8),
-        resident("shared2", [E, D // 32, I // 16, 16, 32], torch.int8),
+        # Each rank owns a complete NZ descriptor, including its singleton batch axis.
+        resident("shared13", [E, 1, 2 * I // 32, D // 16, 16, 32], torch.int8),
+        resident("shared2", [E, 1, D // 32, I // 16, 16, 32], torch.int8),
         resident("ss1", [E, 1, I]), resident("ss2", [E, 1, D]), resident("ss3", [E, 1, I]),
         TensorSpec("ids", [E, T, ROUTE_WIDTH], torch.int32),
         TensorSpec("output", [E, T, D], torch.bfloat16),
