@@ -183,7 +183,10 @@ def build_kernel(t: int = BENCH_SEQ, groups: int | None = None, chunk: int = CHU
         for core in pl.spmd(gather_blocks, name_hint="prefill_text_logit_rows"):
             workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for row in pl.range(core, rows_pad, workers):
-                src = pl.cast(pl.tensor.read(logit_ids, [row]), pl.INDEX)
+                # Fill padding from the first token without reading inactive logit IDs.
+                src = pl.cast(0, pl.INDEX)
+                if row < valid_rows:
+                    src = pl.cast(pl.tensor.read(logit_ids, [row]), pl.INDEX)
                 head_resid[row : row + 1, 0:C] = residual_out[src : src + 1, 0:C]
                 head_delta[row : row + 1, 0:C] = mlp_out[src : src + 1, 0:C]
 

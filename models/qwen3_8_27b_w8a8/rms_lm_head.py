@@ -51,11 +51,9 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
     every loop here steps a whole `row_tile` of 16, so a one-row tensor gave `pl.range` zero
     iterations and returned with `logits` untouched -- no error, no output.
 
-    So the inputs and `logits` carry a row extent that is a multiple of `row_tile`, the
-    loops cover all of it, and only the store is trimmed, with `pl.tensor.set_validshape`.
-    The padded rows are normed and projected and then not written, which costs at most one
-    tile of arithmetic and keeps every read inside the tensor. `qwen3_14b/rms_lm_head.py`
-    carries the same idiom.
+    Normalize and project only tiles containing live rows. The last tile reads
+    padded inputs and stores only its live prefix, even when the serving buffer
+    has additional whole tiles of padding.
     """
 
     HIDDEN = hidden
@@ -75,9 +73,10 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
         delta.bind_dynamic(0, ROWS_DYN)
         logits.bind_dynamic(0, ROWS_DYN)
         row_dim = pl.tensor.dim(residual, 0)
+        active_rows = pl.min(valid_rows, row_dim)
         w_row = pl.reshape(norm_w[:], [1, HIDDEN])
         normed = pl.create_tensor([row_dim, HIDDEN], dtype=pl.BF16)
-        for r0 in pl.parallel(0, row_dim, row_tile):
+        for r0 in pl.parallel(0, active_rows, row_tile):
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="final_rmsnorm"):
                 partial_sq = pl.full([1, row_tile], dtype=pl.FP32, value=0.0)
                 for k0 in pl.range(0, HIDDEN, rms_k_tile):
@@ -103,7 +102,7 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
         # One grid-stride over the vocab tiles: each block owns a disjoint set of
         # columns, so there is no split-K and no atomic store.
         for core in pl.spmd(lm_cores, name_hint="lm_head"):
-            for r0 in pl.range(0, row_dim, row_tile):
+            for r0 in pl.range(0, active_rows, row_tile):
                 for vb in pl.range(core, VOCAB // vocab_tile, lm_cores):
                     v0 = vb * vocab_tile
                     acc = pl.create_tensor([row_tile, vocab_tile], dtype=pl.FP32)
@@ -112,7 +111,7 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
                         lm_h_tile = normed[r0 : r0 + row_tile, k0 : k0 + lm_k_tile]
                         lm_w_tile = lm_w[v0 : v0 + vocab_tile, k0 : k0 + lm_k_tile]
                         acc = pl.matmul_acc(acc, lm_h_tile, lm_w_tile, b_trans=True, init_cond=(kb == 0))
-                    live = pl.min(row_tile, valid_rows - r0)
+                    live = pl.min(row_tile, active_rows - r0)
                     trimmed = pl.tensor.set_validshape(acc, live, vocab_tile)
                     logits[r0 : r0 + row_tile, v0 : v0 + vocab_tile] = trimmed
         return logits
@@ -283,9 +282,11 @@ if __name__ == "__main__":
 
     for rows in cases:
         print(f"[case] rms_lm_head rows={rows}", flush=True)
+        # Exercise a whole inactive tile in the default single-request case.
+        alignment = 2 * ROW_TILE if args.rows is None and rows == 1 else ROW_TILE
         result = run(
             fn=qwen3_rms_lm_head_test,
-            specs=build_tensor_specs(rows=rows),
+            specs=build_tensor_specs(rows=rows, row_tile=alignment),
             golden_fn=golden_qwen3_rms_lm_head,
             golden_data=args.golden_data,
             runtime_dir=args.runtime_dir,
