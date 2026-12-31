@@ -38,7 +38,7 @@ DEFAULT_CASES = ((16, False), (32, False), (64, True))
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
-TOK_TILE = 16           # tokens per tile; 16 scalar scale writes fill one 64-byte line
+TOK_TILE = 16           # tokens per tile; one 64-byte line of FP32 scales
 # The fanned decode launch below is vector-only, so it takes this allocation's AIVs.
 # One task is one token, so the task count is the padded decode batch, up to 128; above
 # the launch's width the blocks walk the rest by stride, and each task writes its own
@@ -81,6 +81,7 @@ def build_kernel(heads: int = HQ, *, inline: bool = False):
             ones_col = pl.full([heads, 8], dtype=pl.FP32, value=1.0)
             for tile in pl.range(blk, tiles, workers):
                 t0 = tile * TOK_TILE
+                scales = pl.tile.create([1, TOK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
                 for i in pl.pipeline(TOK_TILE, stage=1):
                     r0 = t0 + i
                     h0 = r0 * heads
@@ -94,7 +95,7 @@ def build_kernel(heads: int = HQ, *, inline: bool = False):
                     col_amax = pl.reshape(pl.col_max(pl.abs(act)), [D // 8, 8])
                     part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
                     amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-                    pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+                    pl.tile.write(scales, [0, i], pl.read(amax, [0, 0]) / SCALE_MAX)
 
                     # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
                     q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
@@ -103,6 +104,7 @@ def build_kernel(heads: int = HQ, *, inline: bool = False):
                     # 0.9% of the output by one step. `quant_x` carries the measurement.
                     q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
                     q_heads[h0 : h0 + heads, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                act_scale = pl.store(scales, [0, t0], act_scale)
         return act_q, act_scale
 
     return _qwen3_attn_gate_quant

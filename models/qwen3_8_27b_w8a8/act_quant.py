@@ -36,7 +36,7 @@ DEFAULT_CASES = (16, 32)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
-TOK_TILE = 16           # tokens per tile; 16 scalar scale writes fill one 64-byte line
+TOK_TILE = 16           # tokens per tile; one 64-byte line of FP32 scales
 COL_TILE = 128          # the activation row viewed as (INTER // COL_TILE) x COL_TILE
 
 
@@ -65,6 +65,7 @@ def build_kernel(intermediate: int = INTER, *, inline: bool = False):
             ones_col = pl.full([ROW_TILE, 8], dtype=pl.FP32, value=1.0)
             for tile in pl.range(blk, tiles, workers):
                 t0 = tile * TOK_TILE
+                scales = pl.tile.create([1, TOK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
                 for i in pl.pipeline(TOK_TILE, stage=1):
                     r0 = pl.min(t0 + i, t_dim - 1)
                     act_run = pl.cast(act[r0 : r0 + 1, :], target_type=pl.FP32)
@@ -75,7 +76,7 @@ def build_kernel(intermediate: int = INTER, *, inline: bool = False):
                     col_amax = pl.reshape(pl.col_max(pl.abs(act_tile)), [col_tile // 8, 8])
                     part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
                     amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-                    pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+                    pl.tile.write(scales, [0, i], pl.read(amax, [0, 0]) / SCALE_MAX)
 
                     # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
                     q = pl.row_expand_mul(act_tile, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
@@ -85,6 +86,8 @@ def build_kernel(intermediate: int = INTER, *, inline: bool = False):
                     q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
                     q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
                     act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, intermediate])
+                live = pl.min(TOK_TILE, t_dim - t0)
+                act_scale = pl.store(pl.set_validshape(scales, 1, live), [0, t0], act_scale)
         return act_q, act_scale
 
     return _qwen3_act_quant
