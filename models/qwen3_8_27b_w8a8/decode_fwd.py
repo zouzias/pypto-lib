@@ -449,10 +449,7 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
         table[:, :pages] = torch.arange(pages * groups * m, dtype=torch.int32).reshape(pages, -1).T
         return table
 
-    # The rows no sequence owns are zero, which is `decode_attention`'s contract: the
-    # mask closes an unowned column only after its score exists, so a large value there
-    # still reaches `row_max` and the PV matmul. Serving must hold the same, and this
-    # fixture would otherwise run the composed entry at a cache state it must never see.
+    # Start unused page rows at zero, as in a freshly allocated serving pool.
     seq_lens_vec = torch.full((m,), context, dtype=torch.int32)
 
     def pool(offset):

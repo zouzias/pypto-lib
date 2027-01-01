@@ -25,16 +25,10 @@ cached but not yet real. `tail_mask` is indexed by the page's valid count: row `
 its first `v` columns and closes the rest, and row `PAGE` -- which every full page selects
 -- is all open.
 
-**The mask is not the whole story: the rows a sequence does not own must be zero.** A page
-is loaded whole into `k_tile` and `v_tile`, so an unowned row still reaches the QK matmul,
-and `tail_mask` is additive -- it closes a column after its score exists. A large value
-there survives into `row_max` and scales the whole row's softmax; in the PV matmul it
-meets a zeroed probability and `0 * x` is not zero when `x` is not finite. Measured: with
-the unowned rows at 3e38 the output of three of four sequences goes non-finite, and with
-them at NaN so does more of it. This is `deepseek_v4_flash_mtp`'s contract too, whose
-sparse attention reads "invalid lanes (NEG_INF bias, zero kv rows)" and whose fixtures
-build those zero rows deliberately. `page_layout` does the same here, so the gate holds
-the kernel to it.
+Load only the live prefix of each KV page and explicitly zero-pad it before
+both matmuls. An additive score mask cannot exclude NaNs in unused key rows,
+and zero probabilities still propagate NaNs from unused value rows. Padding
+is local to the attention task and leaves the shared cache unchanged.
 
 `l` sums the **BF16-rounded** probabilities, not the FP32 ones, because the BF16 tile is
 what the PV matmul consumes: the denominator has to be the sum of the numerator's own
@@ -150,8 +144,10 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
         tasks = b_dim * HKV
         # Bound, not inline: a launch width holding a call fails codegen.
         blocks = pl.min(tasks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        # One pipe slot leaves vector buffer space for the padded K and V tiles.
         for blk in pl.spmd(blocks,
                            name_hint="decode_attention",
+                           optimizations=[pl.cross_core_slot(slot_num=1)],
                            allow_early_resolve=EARLY_RESOLVE):
             workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for task in pl.range(blk, tasks, workers):
@@ -177,10 +173,12 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
                         pages, init_values=(m_init, zero_col, acc_init)):
                     phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
                     r0 = phys * page
-                    k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    valid = pl.min(page, length - p * page)
+                    k_live = pl.slice(k_pages, [page, D], [r0, kd0], valid_shape=[valid, D])
+                    k_pad = pl.fillpad(k_live, pad_value=pl.PadValue.zero)
+                    k_tile = pl.set_validshape(k_pad, page, D)
                     scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
                     # Row `page` of the table is all open, so a full page needs no branch.
-                    valid = pl.min(page, length - p * page)
                     masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
                     m_cur = pl.row_max(masked)
                     m_new = pl.maximum(m_run, m_cur)
@@ -189,7 +187,9 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
                     probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
                     l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
                     l_new = pl.add(pl.mul(l_run, alpha), l_cur)
-                    v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    v_live = pl.slice(v_pages, [page, D], [r0, kd0], valid_shape=[valid, D])
+                    v_pad = pl.fillpad(v_live, pad_value=pl.PadValue.zero)
+                    v_tile = pl.set_validshape(v_pad, page, D)
                     pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
                     m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
@@ -255,6 +255,7 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool, *,
         part_blocks = pl.min(part_tasks, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
         with pl.spmd(part_blocks,
                      name_hint="decode_attention_split",
+                     optimizations=[pl.cross_core_slot(slot_num=1)],
                      allow_early_resolve=EARLY_RESOLVE) as part_tid:
             part_workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for task in pl.range(pl.tile.get_block_idx(), part_tasks, part_workers):
@@ -280,9 +281,11 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool, *,
                     p = p_lo + pp
                     phys = pl.cast(pl.read(block_table, [i, p]), pl.INDEX)
                     r0 = phys * page
-                    k_tile = k_pages[r0 : r0 + page, kd0 : kd0 + D]
-                    scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
                     valid = pl.min(page, length - p * page)
+                    k_live = pl.slice(k_pages, [page, D], [r0, kd0], valid_shape=[valid, D])
+                    k_pad = pl.fillpad(k_live, pad_value=pl.PadValue.zero)
+                    k_tile = pl.set_validshape(k_pad, page, D)
+                    scores = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
                     masked = pl.col_expand_add(scores, tail_mask[valid : valid + 1, 0:page])
                     m_cur = pl.row_max(masked)
                     m_new = pl.maximum(m_run, m_cur)
@@ -291,7 +294,9 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool, *,
                     probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
                     l_cur = pl.row_sum(pl.cast(probs_bf, target_type=pl.FP32))
                     l_new = pl.add(pl.mul(l_run, alpha), l_cur)
-                    v_tile = v_pages[r0 : r0 + page, kd0 : kd0 + D]
+                    v_live = pl.slice(v_pages, [page, D], [r0, kd0], valid_shape=[valid, D])
+                    v_pad = pl.fillpad(v_live, pad_value=pl.PadValue.zero)
+                    v_tile = pl.set_validshape(v_pad, page, D)
                     pv = pl.matmul(probs_bf, v_tile, out_dtype=pl.FP32)
                     acc_new = pl.add(pl.row_expand_mul(acc_run, alpha), pv)
                     m_end, l_end, acc_end = pl.yield_(m_new, l_new, acc_new)
@@ -447,7 +452,7 @@ def build_tensor_specs(batch: int = 4, context: int = 320, max_pages: int = 8,
     """A batch of sequences whose pages are scattered through a pool sized to their lengths.
 
     `page_layout` owns the lane lengths, the table, the pool extent and which rows a
-    sequence holds. The rows none holds are zeroed, which is the contract below.
+    sequence holds. Unused rows contain NaNs to detect reads beyond the live prefix.
     """
     import torch
     from golden import TensorSpec
@@ -459,7 +464,7 @@ def build_tensor_specs(batch: int = 4, context: int = 320, max_pages: int = 8,
     def pool(seed):
         def make():
             t = torch.randn(pool_pages * PAGE, KV_WIDTH, generator=torch.Generator().manual_seed(seed))
-            t[~owned] = 0.0
+            t[~owned] = float("nan")
             return t.to(bf)
         return make
 
